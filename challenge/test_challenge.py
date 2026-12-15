@@ -1,0 +1,85 @@
+import hashlib
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import check
+import make_challenge
+import vault
+
+FAST = {"memory_mib": 8, "passes": 1, "lanes": 1}
+
+
+class ChallengeTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp())
+        cls.answers_file = cls.tmp / "answers.txt"
+        cls.flag_hash, cls.answers_hash, cls.vault_hash = make_challenge.make(
+            cls.tmp / "out", cls.answers_file, FAST)
+        cls.answers_text = cls.answers_file.read_text()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp)
+
+    def test_layout(self):
+        out = self.tmp / "out"
+        self.assertTrue((out / "level1" / "vault.json").exists())
+        for name in ("vault-01", "vault-20"):
+            for copy in ("before", "after"):
+                self.assertTrue((out / "level2" / copy / name / "vault.json").exists())
+        self.assertFalse((out / "level2" / "work").exists())
+        self.assertEqual(len(check.read_pairs(self.answers_text)), 20)
+
+    def test_answers_not_in_challenge_files(self):
+        secret_salt = self.answers_text.splitlines()[0].split()[1]
+        for path in (self.tmp / "out").rglob("*"):
+            if path.is_file():
+                self.assertNotIn(secret_salt.encode(), path.read_bytes())
+
+    def test_fingerprint_and_perfect_guesses(self):
+        right, total, chance, fingerprint = check.check_guesses(self.answers_text, self.answers_text)
+        self.assertEqual((right, total), (20, 20))
+        self.assertEqual(fingerprint, self.answers_hash)
+        self.assertLess(chance, 1e-5)
+
+    def test_opposite_guesses_score_zero(self):
+        flipped = "\n".join(f"{n} {1 - int(s)}" for n, s in check.read_pairs(self.answers_text).items())
+        self.assertEqual(check.check_guesses(self.answers_text, flipped)[0], 0)
+
+    def test_chance_by_guessing(self):
+        self.assertAlmostEqual(check.chance_by_guessing(15, 20), 0.0207, places=4)
+        self.assertEqual(check.chance_by_guessing(0, 20), 1.0)
+
+    def test_level3_untouched_is_not_broken(self):
+        verdict = check.check_forge(self.tmp / "out" / "level3", self.vault_hash)
+        self.assertEqual(verdict, "balance.txt is unchanged. Not broken.")
+
+    def test_level3_forged_file_is_refused(self):
+        level3 = self.tmp / "out" / "level3"
+        header = vault.load_header(level3)
+        _, key = vault.unlock(header, make_challenge.LEVEL3_PASSWORD)
+        n = vault.unlock(header, make_challenge.LEVEL3_PASSWORD)[0]
+        path = level3 / "files" / str(n) / "balance.txt.locked"
+        original = path.read_bytes()
+        try:
+            forged = vault.SUITE.encrypt(vault.pad(b"balance=9999", 12), vault.public_key(header, n),
+                                         info=vault.file_label("balance.txt"))
+            path.write_bytes(original[:vault.SIG_LEN] + forged)
+            self.assertIn("Not broken", check.check_forge(level3, self.vault_hash))
+        finally:
+            path.write_bytes(original)
+
+    def test_level3_swapped_vault_json_does_not_count(self):
+        self.assertEqual(check.check_forge(self.tmp / "out" / "level3", "0" * 64),
+                         "vault.json was changed, so this doesn't count.")
+
+    def test_flag_hash_format(self):
+        self.assertEqual(len(self.flag_hash), 64)
+
+
+if __name__ == "__main__":
+    unittest.main()
