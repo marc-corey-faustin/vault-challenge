@@ -300,6 +300,77 @@ class VaultTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             vault.load_header(self.dir)
 
+    def test_tampered_copy_in_either_slot_blocks_both_passwords(self):
+        # Opening checks both slots, so a tampered copy can't be used to learn which is real.
+        for slot in vault.SLOTS:
+            self.add(b"real", f"f{slot}.txt", decoy=b"fake")
+            path = self.locked(slot, f"f{slot}.txt")
+            data = bytearray(path.read_bytes())
+            data[-1] ^= 1
+            path.write_bytes(bytes(data))
+            for password in (PASSWORD, DECOY):
+                with self.assertRaises(ValueError):
+                    vault.open_file(self.dir, f"f{slot}.txt", password)
+
+    def test_malformed_vault_json_is_a_value_error(self):
+        for bad in ("[]", "{}", "null", '{"slots": 5}'):
+            (self.dir / "vault.json").write_text(bad)
+            with self.assertRaises(ValueError):
+                self.add(b"x", "a.txt")
+            with self.assertRaises(ValueError):
+                vault.open_file(self.dir, "a.txt", PASSWORD)
+
+    def test_folder_in_place_of_a_file_is_a_value_error(self):
+        self.add(b"x", "a.txt")
+        self.locked(self.real, "a.txt").unlink()
+        self.locked(self.real, "a.txt").mkdir()
+        with self.assertRaises(ValueError):
+            vault.open_file(self.dir, "a.txt", PASSWORD)
+
+    def test_huge_file_list_refused_before_reading(self):
+        with open(self.dir / "files.list", "r+b") as f:
+            f.truncate(vault.SIG_LEN + vault.MAX_JSON + 1)
+        with self.assertRaises(ValueError):
+            vault.list_files(self.dir, PASSWORD)
+
+    def test_names_differing_only_in_case_refused(self):
+        self.add(b"x", "report.pdf")
+        with self.assertRaises(ValueError):
+            self.add(b"y", "Report.pdf")
+
+    def test_interrupted_add_leaves_old_version(self):
+        self.add(b"version 1", "a.txt", decoy=b"decoy one")
+        real_open, calls = vault.os.open, []
+
+        def fail_second_temp(path, flags, *args, **kwargs):
+            if str(path).startswith(".tmp-"):
+                calls.append(path)
+                if len(calls) == 2:
+                    raise OSError("disk full")
+            return real_open(path, flags, *args, **kwargs)
+        vault.os.open = fail_second_temp
+        try:
+            with self.assertRaises(OSError):
+                self.add(b"version 2", "a.txt", decoy=b"decoy two")
+        finally:
+            vault.os.open = real_open
+        self.assertEqual(vault.open_file(self.dir, "a.txt", PASSWORD), b"version 1")
+        self.assertEqual(vault.open_file(self.dir, "a.txt", DECOY), b"decoy one")
+        for n in vault.SLOTS:
+            self.assertEqual([p.name for p in self.locked(n, "a.txt").parent.iterdir()], ["a.txt.locked"])
+
+    def test_init_refuses_a_planted_files_symlink(self):
+        outside = Path(tempfile.mkdtemp())
+        target = Path(tempfile.mkdtemp())
+        try:
+            (target / "files").symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                vault.init(target, "a", "b", FAST)
+            self.assertEqual(list(outside.iterdir()), [])
+        finally:
+            shutil.rmtree(outside)
+            shutil.rmtree(target)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -10,7 +10,7 @@ Level 2, spot the real compartment: 20 vaults, each copied twice (before/ and af
 A fingerprint of the answers is printed, so anyone can check later that they weren't changed.
 
 Level 3, forge a file: one vault whose real password is public (see check.py), holding
-balance.txt. Its signing key is thrown away, and the signed file list pins balance.txt. Change files in level3/files/ so that the vault,
+balance.txt. Its signing key is thrown away, and the signed file list pins balance.txt. Change any file in level3/ except vault.json so that the vault,
 with its original vault.json, opens balance.txt to anything else. The vault.json fingerprint
 is printed, so nobody can win by swapping vault.json.
 

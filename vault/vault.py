@@ -73,6 +73,8 @@ NAME_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 KEYS_CONTEXT = b"vault-v4 keys"
 LIST_CONTEXT = b"vault-v4 file list"
 MAX_JSON = 10_000_000  # bytes; vault.json and files.list are far smaller
+MAX_FILE = 2 ** 30  # largest file the vault takes, 1 GiB
+MAX_LOCKED = MAX_FILE + 8 + 1120 + 16  # padded file + length + X-Wing ciphertext + GCM tag
 
 
 def b64(data):
@@ -106,7 +108,10 @@ def open_folder(vault_dir, *parts):
     Returns a folder handle; reads and writes go through it, so swapping a folder for a
     symlink halfway through can't send a write outside the vault.
     """
-    fd = os.open(vault_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fd = os.open(vault_dir, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        raise ValueError(f"{vault_dir} isn't a vault folder") from None
     try:
         for part in parts:
             try:
@@ -121,48 +126,77 @@ def open_folder(vault_dir, *parts):
         raise
 
 
-def read_file(vault_dir, *parts):
-    """Read a regular file inside the vault. Symlinks and anything else are refused."""
+def read_file(vault_dir, *parts, limit):
+    """Read a regular file inside the vault, up to `limit` bytes. Anything else is refused."""
     folder = open_folder(vault_dir, *parts[:-1])
     try:
         try:
             fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
         except OSError:
             raise ValueError(f"{parts[-1]} is missing or isn't a regular file") from None
-        with os.fdopen(fd, "rb") as f:
-            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
                 raise ValueError(f"{parts[-1]} isn't a regular file")
-            return f.read()
+            if info.st_size > limit:
+                raise ValueError(f"{parts[-1]} is too big")
+            with os.fdopen(fd, "rb") as f:
+                fd = -1
+                data = f.read(limit + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if len(data) > limit:
+            raise ValueError(f"{parts[-1]} is too big")
+        return data
     finally:
         os.close(folder)
 
 
-def write_file(vault_dir, *parts, data):
-    """Write a new temp file in the same folder, then rename it over the target.
+def write_files(vault_dir, items):
+    """Write each (path parts, data) to a new temp file in its folder, then rename them all.
 
-    A symlink planted at the target gets replaced, never followed, so nothing outside the
-    vault can be overwritten.
+    Every file is fully written before any rename, so an interruption can't leave a
+    half-written file. A symlink planted at a target gets replaced, never followed, so nothing
+    outside the vault can be overwritten.
     """
-    folder = open_folder(vault_dir, *parts[:-1])
-    tmp = f".tmp-{secrets.token_hex(8)}"
+    staged = []
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
-                     dir_fd=folder)
-        try:
+        for parts, data in items:
+            folder = open_folder(vault_dir, *parts[:-1])
+            tmp = f".tmp-{secrets.token_hex(8)}"
+            staged.append((folder, tmp, parts[-1]))
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                         dir_fd=folder)
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
-            os.replace(tmp, parts[-1], src_dir_fd=folder, dst_dir_fd=folder)
-        except BaseException:
+        for folder, tmp, target in staged:
+            try:
+                if stat.S_ISDIR(os.stat(target, dir_fd=folder, follow_symlinks=False).st_mode):
+                    raise ValueError(f"{target} is a folder, not a file")
+            except FileNotFoundError:
+                pass
+        for folder, tmp, target in staged:
+            os.replace(tmp, target, src_dir_fd=folder, dst_dir_fd=folder)
+    except BaseException:
+        for folder, tmp, _ in staged:
             try:
                 os.unlink(tmp, dir_fd=folder)
             except OSError:
                 pass
-            raise
+        raise
     finally:
-        os.close(folder)
+        for folder, _, _ in staged:
+            os.close(folder)
+
+
+def write_file(vault_dir, *parts, data):
+    write_files(vault_dir, [(parts, data)])
 
 
 def check_settings(settings):
+    if not isinstance(settings, dict) or not isinstance(settings.get("salt"), str):
+        raise ValueError("Argon2 settings are malformed")
     for field, (low, high) in ARGON2_LIMITS.items():
         value = settings.get(field)
         if type(value) is not int or not low <= value <= high:
@@ -203,6 +237,13 @@ def check_keys(header):
     Without this, someone who can edit vault.json could swap in their own public keys and read
     every file added afterwards.
     """
+    if not (isinstance(header, dict) and isinstance(header.get("slots"), list)
+            and len(header["slots"]) == len(SLOTS) and isinstance(header.get("argon2"), dict)
+            and all(isinstance(header.get(k), str) for k in ("sign_public", "keys_signature"))
+            and all(isinstance(s, dict) and all(isinstance(s.get(k), str) for k in
+                    ("mlkem_public", "x25519_public", "locked_keys", "recovery_locked_keys"))
+                    for s in header["slots"])):
+        raise ValueError("vault.json is malformed")
     try:
         public = mldsa.MLDSA65PublicKey.from_public_bytes(unb64(header["sign_public"]))
         public.verify(unb64(header["keys_signature"]), keys_message(header), KEYS_CONTEXT)
@@ -243,7 +284,7 @@ def save_header(vault_dir, header):
 
 
 def load_header(vault_dir):
-    return parse_json(read_file(vault_dir, "vault.json"))
+    return parse_json(read_file(vault_dir, "vault.json", limit=MAX_JSON))
 
 
 def read_list(vault_dir, public):
@@ -251,14 +292,20 @@ def read_list(vault_dir, public):
 
     Returns (list, its fingerprint).
     """
-    blob = read_file(vault_dir, "files.list")
+    blob = read_file(vault_dir, "files.list", limit=SIG_LEN + MAX_JSON)
     try:
         public.verify(blob[:SIG_LEN], blob[SIG_LEN:], LIST_CONTEXT)
     except InvalidSignature:
         raise ValueError("the file list isn't signed by this vault's signing key") from None
     file_list = parse_json(blob[SIG_LEN:])
-    for name in file_list["files"]:
+    if not (isinstance(file_list, dict) and type(file_list.get("counter")) is int
+            and isinstance(file_list.get("files"), dict)):
+        raise ValueError("files.list is malformed")
+    for name, hashes in file_list["files"].items():
         check_name(name)
+        if not (isinstance(hashes, list) and len(hashes) == len(SLOTS)
+                and all(isinstance(h, str) for h in hashes)):
+            raise ValueError("files.list is malformed")
     return file_list, hashlib.sha256(blob[SIG_LEN:]).hexdigest()
 
 
@@ -280,8 +327,21 @@ def init(vault_dir, password, decoy_password, settings=DEFAULT_ARGON2):
     if password == decoy_password:
         raise ValueError("the real and decoy passwords must be different")
     vault_dir = Path(vault_dir)
-    if (vault_dir / "vault.json").exists() or (vault_dir / "vault.json").is_symlink():
-        raise FileExistsError(f"{vault_dir} already has a vault")
+    vault_dir.mkdir(parents=True, exist_ok=True)
+    top = open_folder(vault_dir)
+    try:
+        try:
+            os.mkdir("files", 0o700, dir_fd=top)  # refuses an existing folder or planted symlink
+        except FileExistsError:
+            raise ValueError(f"{vault_dir} already has a vault") from None
+        files = os.open("files", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=top)
+        try:
+            for n in SLOTS:
+                os.mkdir(str(n), 0o700, dir_fd=files)
+        finally:
+            os.close(files)
+    finally:
+        os.close(top)
     signing_key = mldsa.MLDSA65PrivateKey.generate()
     header = {"format": FORMAT, "argon2": dict(settings, salt=b64(os.urandom(16))),
               "sign_public": b64(signing_key.public_key().public_bytes_raw()), "slots": []}
@@ -304,7 +364,6 @@ def init(vault_dir, password, decoy_password, settings=DEFAULT_ARGON2):
         slot["locked_keys"] = lock_keys(password_key(pw, header["argon2"]),
                                         secrets_by_slot[n], header, n)
         slot["recovery_locked_keys"] = lock_keys(recovery_keys[n], secrets_by_slot[n], header, n)
-        (vault_dir / "files" / str(n)).mkdir(parents=True)
     save_header(vault_dir, header)
     write_list(vault_dir, signing_key, {"counter": 0, "files": {}})
     shares = shamir_mnemonic.generate_mnemonics(1, [(2, 3)], recovery_keys[real])[0]
@@ -368,39 +427,48 @@ def add(vault_dir, data, name, slot, signing_seed, decoy_data, last_list=None):
     name = check_name(name)
     if slot not in SLOTS:
         raise ValueError("slot must be 0 or 1")
+    if max(len(data), len(decoy_data)) > MAX_FILE:
+        raise ValueError("files over 1 GiB aren't supported")
     if padded_size(len(data)) != padded_size(len(decoy_data)):
         raise ValueError("the real and decoy files are too different in size: they must pad to "
                          f"the same size ({padded_size(len(data))} vs {padded_size(len(decoy_data))} bytes)")
     header = load_header(vault_dir)
+    public = check_keys(header)
     signing_key = mldsa.MLDSA65PrivateKey.from_seed_bytes(signing_seed)
-    if b64(signing_key.public_key().public_bytes_raw()) != header["sign_public"]:
+    if signing_key.public_key().public_bytes_raw() != public.public_bytes_raw():
         raise ValueError("this signing key doesn't belong to this vault")
-    check_keys(header)
-    file_list, fingerprint = read_list(vault_dir, signing_key.public_key())
+    file_list, fingerprint = read_list(vault_dir, public)
     if last_list is not None and fingerprint != last_list:
         raise ValueError("files.list isn't the one from your last add: someone may have put back "
                          "an older copy")
+    for other in file_list["files"]:
+        if other != name and other.casefold() == name.casefold():
+            raise ValueError(f"{name} clashes with {other} on disks that ignore upper/lower case")
     size = padded_size(len(data))
     contents = {slot: data, 1 - slot: decoy_data}
     order = list(SLOTS)
     secrets.SystemRandom().shuffle(order)
-    hashes = {}
-    for n in order:
-        locked = SUITE.encrypt(pad(contents[n], size), public_key(header, n), info=file_label(name))
-        write_file(vault_dir, "files", str(n), f"{name}.locked", data=locked)
-        hashes[n] = hashlib.sha256(locked).hexdigest()
+    locked = {n: SUITE.encrypt(pad(contents[n], size), public_key(header, n), info=file_label(name))
+              for n in order}
+    write_files(vault_dir, [(("files", str(n), f"{name}.locked"), locked[n]) for n in order])
+    hashes = {n: hashlib.sha256(locked[n]).hexdigest() for n in SLOTS}
     file_list["files"][name] = [hashes[n] for n in SLOTS]
     file_list["counter"] += 1
     return write_list(vault_dir, signing_key, file_list)
 
 
 def open_locked(vault_dir, header, public, n, key, name):
-    """Open one file: it must be the exact version in the signed file list, then decrypt."""
-    locked = read_file(vault_dir, "files", str(n), f"{name}.locked")
+    """Open one file: both slots' copies must be the exact versions in the signed file list.
+
+    Both slots are read and checked every time, whichever password was used, so access times
+    and a tampered copy in one slot don't show which slot is real. Only this slot is decrypted.
+    """
     listed = read_list(vault_dir, public)[0]["files"].get(name)
-    if listed is None or hashlib.sha256(locked).hexdigest() != listed[n]:
+    copies = [read_file(vault_dir, "files", str(m), f"{name}.locked", limit=MAX_LOCKED)
+              if listed is not None else b"" for m in SLOTS]
+    if listed is None or any(hashlib.sha256(copies[m]).hexdigest() != listed[m] for m in SLOTS):
         raise ValueError(f"{name} isn't the version in the vault's signed file list")
-    return unpad(SUITE.decrypt(locked, key, info=file_label(name)))
+    return unpad(SUITE.decrypt(copies[n], key, info=file_label(name)))
 
 
 def open_file(vault_dir, name, password, header=None):
@@ -528,7 +596,13 @@ def main():
     sub.add_parser("recover").add_argument("vault")
     sub.add_parser("bench")
     args = parser.parse_args()
+    try:
+        run(args)
+    except (ValueError, OSError, shamir_mnemonic.MnemonicError) as e:
+        sys.exit(f"Stopped: {e}")
 
+
+def run(args):
     if args.cmd == "init":
         key_file = Path(args.signing_key_file)
         if key_file.exists():
@@ -543,7 +617,8 @@ def main():
         print(f"Real slot number: {real}. Use it with add --slot. Keep it with your own")
         print("settings, not next to the vault, because it says which slot is real.\n")
         print("Recovery shares. Write each one down and keep them in 3 different places.")
-        print("Any 2 can reset your real password. They are shown only this once.\n")
+        print("Any 2 can reset your real password and can open your real files, so guard them")
+        print("like your password. They are shown only this once.\n")
         for i, share in enumerate(shares, 1):
             print(f"Share {i}:\n{share}\n")
     elif args.cmd == "add":
@@ -552,10 +627,7 @@ def main():
         seed = unb64(Path(args.key).read_text().strip())
         state = Path(args.key + ".list")  # fingerprint of the file list after your last add
         last = state.read_text().strip() if state.exists() else None
-        try:
-            new = add(args.vault, Path(args.file).read_bytes(), name, args.slot, seed, decoy, last)
-        except ValueError as e:
-            sys.exit(f"Not added: {e}")
+        new = add(args.vault, Path(args.file).read_bytes(), name, args.slot, seed, decoy, last)
         state.write_text(new + "\n")
         print(f"Locked {name}")
     elif args.cmd == "open":
@@ -568,12 +640,8 @@ def main():
         print(f"Opened {args.name} to {args.out}")
     elif args.cmd == "recover":
         shares = [input(f"Paste share {i}: ").strip() for i in (1, 2)]
-        try:
-            recover(args.vault, shares, ask_password("New password: ", confirm=True),
-                    ask_password("Decoy password: "))
-        except Exception:
-            sys.exit("Couldn't recover: the shares are wrong or from another vault, the decoy "
-                     "password is wrong, or the new password matches the decoy password.")
+        recover(args.vault, shares, ask_password("New password: ", confirm=True),
+                ask_password("Decoy password: "))
         print("New password set. Your shares and decoy password still work.")
     elif args.cmd == "list":
         try:
