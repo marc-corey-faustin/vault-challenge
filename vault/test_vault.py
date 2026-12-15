@@ -32,7 +32,7 @@ class VaultTest(unittest.TestCase):
     def test_round_trip(self):
         self.add(b"api_key=abc123", "broker.txt")
         self.assertEqual(vault.open_file(self.dir, "broker.txt", PASSWORD), b"api_key=abc123")
-        self.assertEqual(vault.list_files(self.dir), ["broker.txt"])
+        self.assertEqual(vault.list_files(self.dir, PASSWORD), ["broker.txt"])
 
     def test_decoy_password_opens_decoy_file(self):
         self.add(b"api_key=REAL", "broker.txt", decoy=b"api_key=fake_but_longer")
@@ -95,7 +95,7 @@ class VaultTest(unittest.TestCase):
     def test_deleted_file_still_listed(self):
         self.add(b"audit", "audit.txt")
         self.locked(self.real, "audit.txt").unlink()
-        self.assertEqual(vault.list_files(self.dir), ["audit.txt"])
+        self.assertEqual(vault.list_files(self.dir, PASSWORD), ["audit.txt"])
         with self.assertRaises(ValueError):
             vault.open_file(self.dir, "audit.txt", PASSWORD)
 
@@ -262,6 +262,41 @@ class VaultTest(unittest.TestCase):
     def test_repeated_keys_in_vault_json_refused(self):
         raw = (self.dir / "vault.json").read_text().replace('"format": 4,', '"format": 4, "format": 4,')
         (self.dir / "vault.json").write_text(raw)
+        with self.assertRaises(ValueError):
+            vault.load_header(self.dir)
+
+    def test_older_file_list_not_signed_again(self):
+        fingerprint = vault.add(self.dir, b"balance=1000", "balance.txt", self.real, self.seed, b"balance=0420")
+        old_list = (self.dir / "files.list").read_bytes()
+        old_file = {n: self.locked(n, "balance.txt").read_bytes() for n in vault.SLOTS}
+        fingerprint = vault.add(self.dir, b"balance=5", "balance.txt", self.real, self.seed, b"balance=7", fingerprint)
+        fingerprint = vault.add(self.dir, b"late", "late.txt", self.real, self.seed, b"tale", fingerprint)
+        (self.dir / "files.list").write_bytes(old_list)
+        for n in vault.SLOTS:
+            self.locked(n, "balance.txt").write_bytes(old_file[n])
+        with self.assertRaises(ValueError):
+            vault.add(self.dir, b"z", "z.txt", self.real, self.seed, b"y", fingerprint)
+
+    def test_swapped_signing_key_cannot_fake_the_listing(self):
+        self.add(b"a", "a.txt")
+        other = Path(tempfile.mkdtemp())
+        try:
+            _, _, other_seed = vault.init(other, "o", "od", FAST)
+            vault.add(other, b"x", "fake.txt", 0, other_seed, b"y")
+            header = vault.load_header(self.dir)
+            other_header = vault.load_header(other)
+            header["sign_public"] = other_header["sign_public"]
+            key = vault.mldsa.MLDSA65PrivateKey.from_seed_bytes(other_seed)
+            header["keys_signature"] = vault.b64(key.sign(vault.keys_message(header), vault.KEYS_CONTEXT))
+            (self.dir / "vault.json").write_text(json.dumps(header))
+            shutil.copy(other / "files.list", self.dir / "files.list")
+            with self.assertRaises(ValueError):
+                vault.list_files(self.dir, PASSWORD)
+        finally:
+            shutil.rmtree(other)
+
+    def test_deeply_nested_vault_json_refused(self):
+        (self.dir / "vault.json").write_text("[" * 100000 + "]" * 100000)
         with self.assertRaises(ValueError):
             vault.load_header(self.dir)
 

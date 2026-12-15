@@ -38,7 +38,8 @@ Check it: `python challenge/check.py forge levels/level3`
 
 ## Known limits
 
-- A copy of the whole vault folder from an earlier day is still a valid vault. The vault can catch one file being rolled back or deleted, not the whole folder.
+- A copy of the whole vault folder from an earlier day still opens. The vault catches one file being rolled back or deleted, and `vault.py add` refuses to add to an older copy, but opening can't tell an old folder from today's.
+- Recovery resets the password, not the keys. Someone holding an old `vault.json` and the old password can still open files.
 - Every vault has exactly two compartments. The decoy password hides which one is real, not that a decoy exists.
 - The decoy only fools anyone if its files are believable. The vault won't make them up for you.
 
@@ -52,7 +53,9 @@ A review on Dec 14, 2026 found these in the first version. Each one has a test n
 4. A planted symlink could make the vault write outside its folder. Writes now go to a new file that replaces the path, and symlinked folders are refused.
 5. The decoy defaulted to random bytes. Now you have to give it a real file close in size, and files are padded to 1 KB, 2 KB, 4 KB and so on.
 6. The checker took the fingerprint from the command line, so anyone could make it print "broken". The fingerprints are now fixed in `check.py`, and `vault.json` is read once.
-7. An edited `vault.json` could make unlocking run forever. The Argon2 settings are now checked against limits first.
+7. An edited `vault.json` could make unlocking run forever. The Argon2 settings are now checked against limits first (at most 1 GiB and 4 passes).
+
+A second review of those fixes found four more, also fixed with tests: an older file list could be put back and signed again on the next add, `list` could be faked by swapping in another signing key (it now needs a password), a symlink swapped in mid-write could still redirect it (writes now go through folder handles that never follow symlinks), and very deep JSON could crash the program.
 
 ## Rules
 
