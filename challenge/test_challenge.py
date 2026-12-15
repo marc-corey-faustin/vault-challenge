@@ -66,9 +66,9 @@ class ChallengeTest(unittest.TestCase):
         path = level3 / "files" / str(n) / "balance.txt.locked"
         original = path.read_bytes()
         try:
-            forged = vault.SUITE.encrypt(vault.pad(b"balance=9999", 12), vault.public_key(header, n),
-                                         info=vault.file_label("balance.txt"))
-            path.write_bytes(original[:vault.SIG_LEN] + forged)
+            forged = vault.SUITE.encrypt(vault.pad(b"balance=9999", vault.MIN_SIZE),
+                                         vault.public_key(header, n), info=vault.file_label("balance.txt"))
+            path.write_bytes(forged)
             self.assertIn("Not broken", check.check_forge(level3, self.vault_hash))
         finally:
             path.write_bytes(original)
@@ -79,6 +79,24 @@ class ChallengeTest(unittest.TestCase):
 
     def test_flag_hash_format(self):
         self.assertEqual(len(self.flag_hash), 64)
+
+    def test_wrong_flag_does_not_match(self):
+        self.assertFalse(check.check_flag("FLAG{not-the-flag}", self.flag_hash))
+
+    def test_own_vault_with_its_own_hash_does_not_count_by_default(self):
+        # Before: anyone could pass their own vault and its hash and get "broken".
+        self.assertIn("doesn't count", check.check_forge(self.tmp / "out" / "level3"))
+
+    def test_level3_symlinked_vault_json_does_not_count(self):
+        level3 = self.tmp / "out" / "level3"
+        moved = self.tmp / "vault.json.real"
+        (level3 / "vault.json").rename(moved)
+        try:
+            (level3 / "vault.json").symlink_to(moved)
+            self.assertIn("isn't a regular file", check.check_forge(level3, self.vault_hash))
+        finally:
+            (level3 / "vault.json").unlink()
+            moved.rename(level3 / "vault.json")
 
 
 if __name__ == "__main__":

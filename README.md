@@ -1,6 +1,6 @@
 # Break-it challenge: Marc's post-quantum vault
 
-I built a file vault from proven parts: Argon2id for the password, X-Wing (ML-KEM-768 + X25519) to lock each file, AES-256-GCM with one key per file, a 2-of-3 recovery split, and a decoy compartment that opens with a second password, and an ML-DSA-65 signature on every file. The code is in `vault/`. Try to break it.
+I built a file vault from proven parts: Argon2id for the password, X-Wing (ML-KEM-768 + X25519) to lock each file, AES-256-GCM with one key per file, a 2-of-3 recovery split, a decoy compartment that opens with a second password, and ML-DSA-65 signatures on the public keys and on a list of every file. The code is in `vault/`. Try to break it.
 
 Nothing here is "unbreakable", and nobody winning would not prove it safe. What I want are real bugs.
 
@@ -20,7 +20,7 @@ pip install "cryptography==51.0.1" "shamir-mnemonic==0.3.0"
 
 Flag SHA-256: `0a600a971af78d4f21e0798ffd0e65da2887b3699e0b8a3a5a7d76a30c806811`
 
-Check a flag: `python challenge/check.py flag 0a600a971af78d4f21e0798ffd0e65da2887b3699e0b8a3a5a7d76a30c806811 "FLAG{...}"`
+Check a flag: `python challenge/check.py flag "FLAG{...}"`
 
 ## Level 2: spot the real compartment
 
@@ -30,11 +30,32 @@ Answers SHA-256 (so you can check later that I didn't change them): `5bb3945410e
 
 ## Level 3: forge a file
 
-`levels/level3/` is a vault whose real password is public: `level 3 password is public`. It holds `balance.txt`, which says `balance=1000`. Every file in the vault is signed with ML-DSA-65, and the signing key was thrown away. Change the files in `levels/level3/files/` so the vault opens `balance.txt` to anything else, with the original `vault.json`.
+`levels/level3/` is a vault whose real password is public: `level 3 password is public`. It holds `balance.txt`, which says `balance=1000`. The vault's file list is signed with ML-DSA-65 and pins the exact `balance.txt`, and the signing key was thrown away. Change the files in `levels/level3/` (anything but `vault.json`) so the vault opens `balance.txt` to anything else.
 
 vault.json SHA-256: `5369d763c37ae9f3de228c266961914965e45c91405e709b81a0aa3476f48249`
 
-Check it: `python challenge/check.py forge levels/level3 5369d763c37ae9f3de228c266961914965e45c91405e709b81a0aa3476f48249`
+Check it: `python challenge/check.py forge levels/level3`
+
+## Known limits
+
+- A copy of the whole vault folder from an earlier day still opens. The vault catches one file being rolled back or deleted, and `vault.py add` refuses to add to an older copy, but opening can't tell an old folder from today's.
+- Recovery resets the password, not the keys. Someone holding an old `vault.json` and the old password can still open files.
+- Every vault has exactly two compartments. The decoy password hides which one is real, not that a decoy exists.
+- The decoy only fools anyone if its files are believable. The vault won't make them up for you.
+
+## Fixed after review
+
+A review on Dec 14, 2026 found these in the first version. Each one has a test now.
+
+1. Adding a file trusted the public keys in `vault.json`, so someone who could edit it could read files added later. The keys are now signed at setup and checked before every add.
+2. An older copy of a file could be put back, or a file deleted, without notice. A signed file list with a counter now pins every file.
+3. Recovery changed only the real compartment, so copies from before and after showed which was real. It now rewrites both.
+4. A planted symlink could make the vault write outside its folder. Writes now go to a new file that replaces the path, and symlinked folders are refused.
+5. The decoy defaulted to random bytes. Now you have to give it a real file close in size, and files are padded to 1 KB, 2 KB, 4 KB and so on.
+6. The checker took the fingerprint from the command line, so anyone could make it print "broken". The fingerprints are now fixed in `check.py`, and `vault.json` is read once.
+7. An edited `vault.json` could make unlocking run forever. The Argon2 settings are now checked against limits first (at most 1 GiB and 4 passes).
+
+A second review of those fixes found four more, also fixed with tests: an older file list could be put back and signed again on the next add, `list` could be faked by swapping in another signing key (it now needs a password), a symlink swapped in mid-write could still redirect it (writes now go through folder handles that never follow symlinks), and very deep JSON could crash the program.
 
 ## Rules
 
