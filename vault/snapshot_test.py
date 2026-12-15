@@ -38,6 +38,10 @@ def real_slot_only(vault_dir, data, name, slot, seed):
     (Path(vault_dir) / "files" / str(slot) / f"{name}.locked").write_bytes(locked)
 
 
+def as_built(vault_dir, data, name, slot, seed):
+    vault.add(vault_dir, data, name, slot, seed, os.urandom(len(data)))
+
+
 def guess(scores):
     """Pick the slot with the higher score, coin flip on a tie."""
     if scores[0] == scores[1]:
@@ -73,7 +77,7 @@ def share_with_range(hits, n):
 def main():
     print(f"{TRIALS} vaults per setup, {FILES_BETWEEN} files added between the two copies.\n")
     print("| Setup | Attacker rule | Right guesses (95% range) |\n|---|---|---|")
-    for label, add_file in (("Real slot only", real_slot_only), ("Vault as built", vault.add)):
+    for label, add_file in (("Real slot only", real_slot_only), ("Vault as built", as_built)):
         results = [trial(add_file) for _ in range(TRIALS)]
         for i, rule in enumerate(("Changes", "Newest")):
             hits = sum(r[i] for r in results)

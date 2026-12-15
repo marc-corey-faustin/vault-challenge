@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -22,7 +23,8 @@ class VaultTest(unittest.TestCase):
         shutil.rmtree(self.dir)
 
     def add(self, data, name, decoy=None):
-        vault.add(self.dir, data, name, self.real, self.seed, decoy)
+        vault.add(self.dir, data, name, self.real, self.seed,
+                  os.urandom(len(data)) if decoy is None else decoy)
 
     def locked(self, slot, name):
         return self.dir / "files" / str(slot) / f"{name}.locked"
@@ -37,11 +39,13 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(vault.open_file(self.dir, "broker.txt", PASSWORD), b"api_key=REAL")
         self.assertEqual(vault.open_file(self.dir, "broker.txt", DECOY), b"api_key=fake_but_longer")
 
-    def test_default_decoy_is_random_same_length(self):
-        self.add(b"secret P&L", "pnl.csv")
-        decoy = vault.open_file(self.dir, "pnl.csv", DECOY)
-        self.assertEqual(len(decoy), len(b"secret P&L"))
-        self.assertNotEqual(decoy, b"secret P&L")
+    def test_decoy_file_is_required(self):
+        with self.assertRaises(TypeError):
+            vault.add(self.dir, b"secret P&L", "pnl.csv", self.real, self.seed)
+
+    def test_decoy_too_different_in_size_refused(self):
+        with self.assertRaises(ValueError):
+            self.add(b"x" * 5000, "pnl.csv", decoy=b"tiny")
 
     def test_same_password_twice_refused(self):
         with self.assertRaises(ValueError):
@@ -71,31 +75,60 @@ class VaultTest(unittest.TestCase):
     def forge(self, name, data):
         """An attacker with only vault.json locks their own file to the vault's public key."""
         header = vault.load_header(self.dir)
-        locked = vault.SUITE.encrypt(vault.pad(data, len(data)), vault.public_key(header, self.real),
-                                     info=vault.file_label(name))
-        return locked
+        return vault.SUITE.encrypt(vault.pad(data, vault.MIN_SIZE), vault.public_key(header, self.real),
+                                   info=vault.file_label(name))
 
-    def test_forged_file_without_signature_refused(self):
+    def test_forged_file_refused(self):
         self.add(b"api_key=REAL", "broker.txt")
-        forged = self.forge("broker.txt", b"api_key=ATTACKER")
-        self.locked(self.real, "broker.txt").write_bytes(bytes(vault.SIG_LEN) + forged)
+        self.locked(self.real, "broker.txt").write_bytes(self.forge("broker.txt", b"api_key=ATTACKER"))
         with self.assertRaises(ValueError):
             vault.open_file(self.dir, "broker.txt", PASSWORD)
 
-    def test_forged_file_with_reused_signature_refused(self):
-        self.add(b"api_key=REAL", "broker.txt")
-        old = self.locked(self.real, "broker.txt").read_bytes()
-        forged = self.forge("broker.txt", b"api_key=ATTACKER")
-        self.locked(self.real, "broker.txt").write_bytes(old[:vault.SIG_LEN] + forged)
+    def test_older_copy_of_file_refused(self):
+        self.add(b"balance=1000", "balance.txt")
+        old = self.locked(self.real, "balance.txt").read_bytes()
+        self.add(b"balance=5", "balance.txt")
+        self.locked(self.real, "balance.txt").write_bytes(old)
         with self.assertRaises(ValueError):
-            vault.open_file(self.dir, "broker.txt", PASSWORD)
+            vault.open_file(self.dir, "balance.txt", PASSWORD)
+
+    def test_deleted_file_still_listed(self):
+        self.add(b"audit", "audit.txt")
+        self.locked(self.real, "audit.txt").unlink()
+        self.assertEqual(vault.list_files(self.dir), ["audit.txt"])
+        with self.assertRaises(ValueError):
+            vault.open_file(self.dir, "audit.txt", PASSWORD)
+
+    def test_edited_file_list_refused(self):
+        self.add(b"a", "a.txt")
+        path = self.dir / "files.list"
+        data = bytearray(path.read_bytes())
+        data[-2] ^= 1
+        path.write_bytes(bytes(data))
+        with self.assertRaises(ValueError):
+            vault.open_file(self.dir, "a.txt", PASSWORD)
+
+    def test_swapped_slot_keys_refused_before_adding(self):
+        # The attacker swaps in their own public keys, hoping the next add locks files to them.
+        other = Path(tempfile.mkdtemp())
+        try:
+            vault.init(other, "attacker", "attacker decoy", FAST)
+            header = vault.load_header(self.dir)
+            header["slots"] = [dict(s, **{k: o[k] for k in ("mlkem_public", "x25519_public")})
+                               for s, o in zip(header["slots"], vault.load_header(other)["slots"])]
+            (self.dir / "vault.json").write_text(json.dumps(header))
+            with self.assertRaises(ValueError):
+                self.add(b"api_key=REAL", "broker.txt")
+            self.assertFalse(self.locked(self.real, "broker.txt").exists())
+        finally:
+            shutil.rmtree(other)
 
     def test_other_vaults_signing_key_refused(self):
         other = Path(tempfile.mkdtemp())
         try:
             _, _, other_seed = vault.init(other, "o", "od", FAST)
             with self.assertRaises(ValueError):
-                vault.add(self.dir, b"x", "a.txt", self.real, other_seed)
+                vault.add(self.dir, b"x", "a.txt", self.real, other_seed, b"y")
         finally:
             shutil.rmtree(other)
 
@@ -150,7 +183,7 @@ class VaultTest(unittest.TestCase):
                             self.locked(self.real, "b.txt").read_bytes())
 
     def test_bad_names_refused(self):
-        for name in ["../x", "a/b", ".hidden", ""]:
+        for name in ["../x", "a/b", ".hidden", "", "C:evil", "a|b", "x\x1b[31m", "a" * 101]:
             with self.assertRaises(ValueError):
                 self.add(b"x", name)
 
@@ -159,7 +192,7 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(len(self.shares), 3)
         for pair in ([0, 1], [0, 2], [1, 2]):
             new = f"new password {pair}"
-            vault.recover(self.dir, [self.shares[i] for i in pair], new)
+            vault.recover(self.dir, [self.shares[i] for i in pair], new, DECOY)
             self.assertEqual(vault.open_file(self.dir, "broker.txt", new), b"api_key=abc123")
         with self.assertRaises(ValueError):
             vault.open_file(self.dir, "broker.txt", PASSWORD)
@@ -167,20 +200,70 @@ class VaultTest(unittest.TestCase):
 
     def test_new_password_cannot_be_decoy(self):
         with self.assertRaises(ValueError):
-            vault.recover(self.dir, self.shares[:2], DECOY)
+            vault.recover(self.dir, self.shares[:2], DECOY, DECOY)
+
+    def test_recovery_needs_the_decoy_password(self):
+        with self.assertRaises(ValueError):
+            vault.recover(self.dir, self.shares[:2], "new password", "wrong decoy")
+
+    def test_recovery_rewrites_both_slots(self):
+        before = vault.load_header(self.dir)
+        vault.recover(self.dir, self.shares[:2], "new password", DECOY)
+        after = vault.load_header(self.dir)
+        for n in vault.SLOTS:
+            self.assertNotEqual(before["slots"][n]["locked_keys"], after["slots"][n]["locked_keys"])
+            self.assertEqual(before["slots"][n]["recovery_locked_keys"],
+                             after["slots"][n]["recovery_locked_keys"])
 
     def test_one_share_is_not_enough(self):
         with self.assertRaises(MnemonicError):
-            vault.recover(self.dir, self.shares[:1], "new password")
+            vault.recover(self.dir, self.shares[:1], "new password", DECOY)
 
     def test_shares_from_another_vault_fail(self):
         other = Path(tempfile.mkdtemp())
         try:
             _, other_shares, _ = vault.init(other, "other", "other decoy", FAST)
             with self.assertRaises(ValueError):
-                vault.recover(self.dir, other_shares[:2], "new password")
+                vault.recover(self.dir, other_shares[:2], "new password", DECOY)
         finally:
             shutil.rmtree(other)
+
+    def test_planted_symlink_not_followed(self):
+        outside = Path(tempfile.mkdtemp())
+        try:
+            target = outside / "important.txt"
+            target.write_bytes(b"keep me")
+            self.locked(self.real, "a.txt").symlink_to(target)
+            self.add(b"secret", "a.txt")
+            self.assertEqual(target.read_bytes(), b"keep me")
+            self.assertFalse(self.locked(self.real, "a.txt").is_symlink())
+        finally:
+            shutil.rmtree(outside)
+
+    def test_symlinked_slot_folder_refused(self):
+        outside = Path(tempfile.mkdtemp())
+        try:
+            slot_dir = self.dir / "files" / str(self.real)
+            shutil.rmtree(slot_dir)
+            slot_dir.symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                self.add(b"secret", "a.txt")
+            self.assertEqual(list(outside.iterdir()), [])
+        finally:
+            shutil.rmtree(outside)
+
+    def test_huge_argon2_setting_refused_before_hashing(self):
+        header = vault.load_header(self.dir)
+        header["argon2"]["passes"] = 10 ** 6
+        (self.dir / "vault.json").write_text(json.dumps(header))
+        with self.assertRaises(ValueError):
+            vault.unlock(vault.load_header(self.dir), PASSWORD)
+
+    def test_repeated_keys_in_vault_json_refused(self):
+        raw = (self.dir / "vault.json").read_text().replace('"format": 4,', '"format": 4, "format": 4,')
+        (self.dir / "vault.json").write_text(raw)
+        with self.assertRaises(ValueError):
+            vault.load_header(self.dir)
 
 
 if __name__ == "__main__":

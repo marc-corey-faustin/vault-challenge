@@ -10,7 +10,7 @@ Level 2, spot the real compartment: 20 vaults, each copied twice (before/ and af
 A fingerprint of the answers is printed, so anyone can check later that they weren't changed.
 
 Level 3, forge a file: one vault whose real password is public (see check.py), holding
-balance.txt. Its signing key is thrown away. Change files in level3/files/ so that the vault,
+balance.txt. Its signing key is thrown away, and the signed file list pins balance.txt. Change files in level3/files/ so that the vault,
 with its original vault.json, opens balance.txt to anything else. The vault.json fingerprint
 is printed, so nobody can win by swapping vault.json.
 
@@ -54,10 +54,12 @@ def level2(out, settings):
         real, _, seed = vault.init(work, secrets.token_urlsafe(12), secrets.token_urlsafe(12),
                                    settings)
         for j in range(3):
-            vault.add(work, os.urandom(random.randint(200, 5000)), f"old-{j}.csv", real, seed)
+            size = random.randint(200, 5000)
+            vault.add(work, os.urandom(size), f"old-{j}.csv", real, seed, os.urandom(size))
         shutil.copytree(work, Path(out) / "before" / name)
         for j in range(5):
-            vault.add(work, os.urandom(random.randint(200, 5000)), f"pnl-{j}.csv", real, seed)
+            size = random.randint(200, 5000)
+            vault.add(work, os.urandom(size), f"pnl-{j}.csv", real, seed, os.urandom(size))
         shutil.copytree(work, Path(out) / "after" / name)
         lines.append(f"{name} {real}")
     shutil.rmtree(Path(out) / "work")
@@ -67,7 +69,8 @@ def level2(out, settings):
 def level3(out, settings):
     """Returns the vault.json fingerprint. The signing key is not kept."""
     real, _, seed = vault.init(out, LEVEL3_PASSWORD, secrets.token_urlsafe(12), settings)
-    vault.add(out, LEVEL3_BALANCE, "balance.txt", real, seed)
+    decoy = b"balance=" + str(1000 + secrets.randbelow(9000)).encode()
+    vault.add(out, LEVEL3_BALANCE, "balance.txt", real, seed, decoy)
     return hashlib.sha256((Path(out) / "vault.json").read_bytes()).hexdigest()
 
 

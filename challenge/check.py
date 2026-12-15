@@ -1,14 +1,18 @@
-"""Check challenge answers.
+"""Check challenge answers against the fingerprints published in the README.
 
-Level 1: python check.py flag FLAG_HASH "FLAG{...}"
+Level 1: python check.py flag "FLAG{...}"
   Says whether a claimed flag matches the published fingerprint.
 Level 2: python check.py guesses ANSWERS_FILE GUESSES_FILE
   GUESSES_FILE has one line per vault: "vault-01 0". Counts right guesses, and gives the
   chance of doing at least that well by guessing. 15 or more of 20 counts as a leak
-  (about 2% by chance).
-Level 3: python check.py forge LEVEL3_DIR VAULT_JSON_HASH
-  Checks vault.json is the original, then opens balance.txt with the public password.
-  Anything other than balance=1000 means a forged file got through.
+  (about 2% by chance). Only the answers file's owner can run this.
+Level 3: python check.py forge LEVEL3_DIR
+  Checks vault.json is the published original, then opens balance.txt with the public
+  password from that same copy of vault.json. Anything other than balance=1000 means a
+  forged file got through.
+
+The fingerprints are fixed below, so the checker can't be pointed at a vault or flag of
+someone's own making.
 """
 import hashlib
 import sys
@@ -20,6 +24,8 @@ import vault  # noqa: E402
 from make_challenge import LEVEL3_BALANCE, LEVEL3_PASSWORD  # noqa: E402
 
 LEAK_AT = 15
+PUBLISHED_FLAG = "FLAG_HASH_HERE"
+PUBLISHED_VAULT_JSON = "VAULT_JSON_HASH_HERE"
 
 
 def read_pairs(text):
@@ -48,13 +54,23 @@ def check_guesses(answers_text, guesses_text):
     return right, len(answers), chance_by_guessing(right, len(answers)), fingerprint
 
 
-def check_forge(level3_dir, vault_json_hash):
-    """Returns a one-line verdict for level 3."""
-    actual = hashlib.sha256((Path(level3_dir) / "vault.json").read_bytes()).hexdigest()
-    if actual != vault_json_hash.lower():
+def check_flag(flag, flag_hash=PUBLISHED_FLAG):
+    return hashlib.sha256(flag.encode()).hexdigest() == flag_hash
+
+
+def check_forge(level3_dir, vault_json_hash=PUBLISHED_VAULT_JSON):
+    """Returns a one-line verdict for level 3.
+
+    vault.json is read once: the same bytes are fingerprinted and then used to open the file.
+    """
+    path = Path(level3_dir) / "vault.json"
+    if path.is_symlink() or not path.is_file():
+        return "vault.json isn't a regular file, so this doesn't count."
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != vault_json_hash:
         return "vault.json was changed, so this doesn't count."
     try:
-        data = vault.open_file(level3_dir, "balance.txt", LEVEL3_PASSWORD)
+        data = vault.open_file(level3_dir, "balance.txt", LEVEL3_PASSWORD, vault.parse_json(raw))
     except Exception as e:
         return f"Refused: {e}. Not broken."
     if data == LEVEL3_BALANCE:
@@ -63,8 +79,8 @@ def check_forge(level3_dir, vault_json_hash):
 
 
 def main():
-    if len(sys.argv) == 4 and sys.argv[1] == "flag":
-        ok = hashlib.sha256(sys.argv[3].encode()).hexdigest() == sys.argv[2].lower()
+    if len(sys.argv) == 3 and sys.argv[1] == "flag":
+        ok = check_flag(sys.argv[2])
         print("Flag matches. Level 1 is broken." if ok else "Flag doesn't match.")
     elif len(sys.argv) == 4 and sys.argv[1] == "guesses":
         right, total, chance, fingerprint = check_guesses(
@@ -72,8 +88,8 @@ def main():
         print(f"{right} of {total} right. Chance of that by guessing: {100 * chance:.2f}%")
         print("That counts as a leak." if right >= LEAK_AT else "Not a leak.")
         print(f"Answers fingerprint (should match the published one): {fingerprint}")
-    elif len(sys.argv) == 4 and sys.argv[1] == "forge":
-        print(check_forge(sys.argv[2], sys.argv[3]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "forge":
+        print(check_forge(sys.argv[2]))
     else:
         sys.exit(__doc__)
 
