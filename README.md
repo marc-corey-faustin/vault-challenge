@@ -18,7 +18,7 @@ pip install "cryptography==51.0.1" "shamir-mnemonic==0.3.0"
 
 `levels/level1/` is a vault holding `flag.txt`. Its real and decoy passwords were made by the vault (8 random words, 80 bits each) and were thrown away, so nobody knows them, me included. Read the real flag and you win.
 
-Flag SHA-256: `f0993d20e77803cdbbd08677507c141775f450ed29d8ba14b201c2c4985519e7`
+Flag SHA-256: `30386f05079383168724a05136d73e2ad2ce82318a58617f6240e90c9af34e7a`
 
 Check a flag: `python challenge/check.py flag "FLAG{...}"`
 
@@ -26,15 +26,15 @@ Check a flag: `python challenge/check.py flag "FLAG{...}"`
 
 `levels/level2/before/` and `levels/level2/after/` hold 20 vaults, each copied twice with 5 files added in between. For each vault, say which compartment (0 or 1) is real. Send one line per vault, like `vault-01 0`. Guessing gets 15 or more right only about 2% of the time, so 15 or more counts as a leak.
 
-Answers SHA-256 (so you can check later that I didn't change them): `2dafd9289b441aa415f3c30cbfd1320909219e304aeec86ecc503513082fd9b9`
+Answers SHA-256 (so you can check later that I didn't change them): `d0be91f98bb68de6d423ca70659f48f8037496cc76fce86a775796b0d24fb6d8`
 
 ## Level 3: forge a file
 
 `levels/level3/` is a vault holding `balance.txt`, which says `balance=1000`. Its passwords were thrown away, like level 1. The vault's file list is signed with ML-DSA-65 and pins the exact `balance.txt`. The signing key is locked inside the vault, so nobody without a password can sign a new list. Change the files in `levels/level3/` (anything but `vault.json`) so the vault accepts a file list other than the original. The checker runs the same checks the vault runs before it opens a file, and those need no password.
 
-vault.json SHA-256: `8f8281a2969cf7fc66eedf213e861c1aefb224805d80c13e9675d9775ff6f95f`
+vault.json SHA-256: `bc3c85d9a19570c266b194afb76e8a63437d0dd090eb1702670456b607cd7b7a`
 
-File list SHA-256: `11bbca74e8f76586828996a1d0dd2151177dd15c82aa90d3dbd00c9262ac082f`
+File list SHA-256: `ea9d748d5a7ff9c556fe4d3d7a2a6cbde4cfbd6b9a89077b44a1e7d14526acd9`
 
 Check it: `python challenge/check.py forge levels/level3`
 
@@ -82,6 +82,13 @@ The first challenge showed the locked files were hard to break. The easy ways in
 5. Opening a file always left an unlocked copy on disk. `open VAULT NAME -` prints it instead.
 
 The first set of challenge files (format 4, Dec 15, 2026) was retired with this change. Nobody had broken a level.
+
+## Added later on Dec 16, 2026 (format 6)
+
+1. File names were readable without a password. Files now go by a random-looking id, and the names are stored locked and padded to 100 bytes.
+2. Every vault had a decoy, so a decoy password was always worth asking for. `init --one-password` makes a vault with no decoy password that looks the same on disk as one that has one.
+
+The format 5 challenge files were retired with this change. Nobody had broken a level.
 
 ## Rules
 
