@@ -1,6 +1,9 @@
+import contextlib
+import io
 import json
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -17,14 +20,14 @@ DECOY = "decoy password"
 class VaultTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
-        self.real, self.shares, self.seed = vault.init(self.dir, PASSWORD, DECOY, FAST)
+        self.real, self.shares = vault.init(self.dir, PASSWORD, DECOY, FAST)
 
     def tearDown(self):
         shutil.rmtree(self.dir)
 
     def add(self, data, name, decoy=None):
-        vault.add(self.dir, data, name, self.real, self.seed,
-                  os.urandom(len(data)) if decoy is None else decoy)
+        return vault.add(self.dir, data, name, PASSWORD,
+                         os.urandom(len(data)) if decoy is None else decoy)
 
     def locked(self, slot, name):
         return self.dir / "files" / str(slot) / f"{name}.locked"
@@ -41,7 +44,7 @@ class VaultTest(unittest.TestCase):
 
     def test_decoy_file_is_required(self):
         with self.assertRaises(TypeError):
-            vault.add(self.dir, b"secret P&L", "pnl.csv", self.real, self.seed)
+            vault.add(self.dir, b"secret P&L", "pnl.csv", PASSWORD)
 
     def test_decoy_too_different_in_size_refused(self):
         with self.assertRaises(ValueError):
@@ -126,9 +129,10 @@ class VaultTest(unittest.TestCase):
     def test_other_vaults_signing_key_refused(self):
         other = Path(tempfile.mkdtemp())
         try:
-            _, _, other_seed = vault.init(other, "o", "od", FAST)
+            vault.init(other, "o", "od", FAST)
+            other_signer = vault.unlock(vault.load_header(other), "o")[2]
             with self.assertRaises(ValueError):
-                vault.add(self.dir, b"x", "a.txt", self.real, other_seed, b"y")
+                vault.add_unlocked(self.dir, self.real, other_signer, b"x", "a.txt", b"y")
         finally:
             shutil.rmtree(other)
 
@@ -222,7 +226,7 @@ class VaultTest(unittest.TestCase):
     def test_shares_from_another_vault_fail(self):
         other = Path(tempfile.mkdtemp())
         try:
-            _, other_shares, _ = vault.init(other, "other", "other decoy", FAST)
+            _, other_shares = vault.init(other, "other", "other decoy", FAST)
             with self.assertRaises(ValueError):
                 vault.recover(self.dir, other_shares[:2], "new password", DECOY)
         finally:
@@ -260,33 +264,33 @@ class VaultTest(unittest.TestCase):
             vault.unlock(vault.load_header(self.dir), PASSWORD)
 
     def test_repeated_keys_in_vault_json_refused(self):
-        raw = (self.dir / "vault.json").read_text().replace('"format": 4,', '"format": 4, "format": 4,')
+        raw = (self.dir / "vault.json").read_text().replace('"format": 5,', '"format": 5, "format": 5,')
         (self.dir / "vault.json").write_text(raw)
         with self.assertRaises(ValueError):
             vault.load_header(self.dir)
 
     def test_older_file_list_not_signed_again(self):
-        fingerprint = vault.add(self.dir, b"balance=1000", "balance.txt", self.real, self.seed, b"balance=0420")
+        fingerprint = vault.add(self.dir, b"balance=1000", "balance.txt", PASSWORD, b"balance=0420")
         old_list = (self.dir / "files.list").read_bytes()
         old_file = {n: self.locked(n, "balance.txt").read_bytes() for n in vault.SLOTS}
-        fingerprint = vault.add(self.dir, b"balance=5", "balance.txt", self.real, self.seed, b"balance=7", fingerprint)
-        fingerprint = vault.add(self.dir, b"late", "late.txt", self.real, self.seed, b"tale", fingerprint)
+        fingerprint = vault.add(self.dir, b"balance=5", "balance.txt", PASSWORD, b"balance=7", fingerprint)
+        fingerprint = vault.add(self.dir, b"late", "late.txt", PASSWORD, b"tale", fingerprint)
         (self.dir / "files.list").write_bytes(old_list)
         for n in vault.SLOTS:
             self.locked(n, "balance.txt").write_bytes(old_file[n])
         with self.assertRaises(ValueError):
-            vault.add(self.dir, b"z", "z.txt", self.real, self.seed, b"y", fingerprint)
+            vault.add(self.dir, b"z", "z.txt", PASSWORD, b"y", fingerprint)
 
     def test_swapped_signing_key_cannot_fake_the_listing(self):
         self.add(b"a", "a.txt")
         other = Path(tempfile.mkdtemp())
         try:
-            _, _, other_seed = vault.init(other, "o", "od", FAST)
-            vault.add(other, b"x", "fake.txt", 0, other_seed, b"y")
+            vault.init(other, "o", "od", FAST)
+            vault.add(other, b"x", "fake.txt", "o", b"y")
             header = vault.load_header(self.dir)
             other_header = vault.load_header(other)
             header["sign_public"] = other_header["sign_public"]
-            key = vault.mldsa.MLDSA65PrivateKey.from_seed_bytes(other_seed)
+            key = vault.unlock(other_header, "o")[2]
             header["keys_signature"] = vault.b64(key.sign(vault.keys_message(header), vault.KEYS_CONTEXT))
             (self.dir / "vault.json").write_text(json.dumps(header))
             shutil.copy(other / "files.list", self.dir / "files.list")
@@ -370,6 +374,179 @@ class VaultTest(unittest.TestCase):
         finally:
             shutil.rmtree(outside)
             shutil.rmtree(target)
+
+    def test_made_passwords_are_8_random_words(self):
+        made = [vault.make_password() for _ in range(50)]
+        self.assertEqual(len(set(made)), 50)
+        for password in made:
+            words = password.split("-")
+            self.assertEqual(len(words), 8)
+            self.assertTrue(all(w in vault.WORDLIST for w in words))
+        self.assertEqual(len(vault.WORDLIST), 1024)  # 8 words of 10 bits each is 80 bits
+
+    def test_wrong_password_cannot_add(self):
+        with self.assertRaises(ValueError):
+            vault.add(self.dir, b"secret", "a.txt", "wrong password", b"decoy!")
+        for n in vault.SLOTS:
+            self.assertFalse(self.locked(n, "a.txt").exists())
+        self.assertEqual(vault.list_files(self.dir, PASSWORD), [])
+
+    def test_the_password_decides_which_slot_gets_the_file(self):
+        # Adding with the decoy password puts the files the other way round. That's why
+        # the command line asks for the real password.
+        vault.add(self.dir, b"typed first", "a.txt", DECOY, b"typed after")
+        self.assertEqual(vault.open_file(self.dir, "a.txt", DECOY), b"typed first")
+        self.assertEqual(vault.open_file(self.dir, "a.txt", PASSWORD), b"typed after")
+
+    def test_signing_key_is_locked_inside_both_slots(self):
+        header = vault.load_header(self.dir)
+        public = vault.unb64(header["sign_public"])
+        for password in (PASSWORD, DECOY):
+            signer = vault.unlock(header, password)[2]
+            self.assertEqual(signer.public_key().public_bytes_raw(), public)
+        # Nothing but the vault's own files was made: no key file, no slot number to keep.
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["files", "files.list", "vault.json"])
+
+    def test_older_copy_of_the_whole_vault_refused(self):
+        self.add(b"balance=1000", "balance.txt", decoy=b"balance=0420")
+        old = Path(tempfile.mkdtemp()) / "old"
+        try:
+            shutil.copytree(self.dir, old)
+            newest = self.add(b"balance=5", "balance.txt", decoy=b"balance=7")
+            self.assertEqual(vault.open_file(self.dir, "balance.txt", PASSWORD, last_list=newest), b"balance=5")
+            shutil.rmtree(self.dir)
+            shutil.copytree(old, self.dir)  # someone puts the whole older folder back
+            for password in (PASSWORD, DECOY):
+                with self.assertRaises(ValueError):
+                    vault.open_file(self.dir, "balance.txt", password, last_list=newest)
+                with self.assertRaises(ValueError):
+                    vault.list_files(self.dir, password, last_list=newest)
+            with self.assertRaises(ValueError):
+                vault.add(self.dir, b"x", "x.txt", PASSWORD, b"y", newest)
+            # A computer that has never seen the vault has nothing to compare with.
+            self.assertEqual(vault.open_file(self.dir, "balance.txt", PASSWORD), b"balance=1000")
+        finally:
+            shutil.rmtree(old.parent)
+
+
+class CommandLineTest(unittest.TestCase):
+    """Runs the real command line with the password prompt answered by the test."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.vault = str(self.tmp / "v")
+        self.typed = []  # what the test "types" at each password prompt, in order
+        self.old = (vault.init, vault.getpass.getpass, os.environ.get("VAULT_STATE_DIR"), sys.argv)
+        real_init = vault.init
+        vault.init = lambda folder, password, decoy: real_init(folder, password, decoy, FAST)
+        vault.getpass.getpass = lambda prompt="": self.typed.pop(0)
+        os.environ["VAULT_STATE_DIR"] = str(self.tmp / "state")
+
+    def tearDown(self):
+        vault.init, vault.getpass.getpass, state, sys.argv = self.old
+        if state is None:
+            del os.environ["VAULT_STATE_DIR"]
+        else:
+            os.environ["VAULT_STATE_DIR"] = state
+        shutil.rmtree(self.tmp)
+
+    def run_cli(self, *args, typed=()):
+        """Returns (what it printed, what it exited with or None)."""
+        self.typed = list(typed)
+        sys.argv = ["vault.py", *args]
+        out = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        stopped = None
+        with contextlib.redirect_stdout(out):
+            try:
+                vault.main()
+            except SystemExit as e:
+                stopped = e.code
+        out.flush()
+        self.assertEqual(self.typed, [], "a password prompt was expected and never came")
+        return out.buffer.getvalue().decode(), stopped
+
+    def make_vault(self):
+        printed, stopped = self.run_cli("init", self.vault)  # no prompt: you can't type a password
+        self.assertIsNone(stopped)
+        real = printed.split("Real password:")[1].split()[0]
+        decoy = printed.split("Decoy password:")[1].split()[0]
+        return printed, real, decoy
+
+    def put(self, name, text):
+        path = self.tmp / name
+        path.write_text(text)
+        return str(path)
+
+    def test_setup_makes_both_passwords_and_no_key_file(self):
+        printed, real, decoy = self.make_vault()
+        for password in (real, decoy):
+            self.assertEqual(len(password.split("-")), 8)
+        self.assertNotEqual(real, decoy)
+        self.assertNotIn("slot", printed.lower())
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["state", "v"])
+
+    def test_add_open_list_with_no_slot_number(self):
+        _, real, decoy = self.make_vault()
+        printed, stopped = self.run_cli("add", self.vault, self.put("pnl.csv", "real numbers"),
+                                        "--decoy", self.put("cover.csv", "fake numbers"), typed=[real])
+        self.assertIsNone(stopped)
+        self.assertIn("still on this computer", printed)
+        self.assertEqual(self.run_cli("open", self.vault, "pnl.csv", "-", typed=[real]), ("real numbers", None))
+        self.assertEqual(self.run_cli("open", self.vault, "pnl.csv", "-", typed=[decoy]), ("fake numbers", None))
+        self.assertEqual(self.run_cli("list", self.vault, typed=[decoy]), ("pnl.csv\n", None))
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["cover.csv", "pnl.csv", "state", "v"])
+
+    def test_old_slot_and_key_options_are_gone(self):
+        self.make_vault()
+        with contextlib.redirect_stderr(io.StringIO()):
+            _, stopped = self.run_cli("add", self.vault, self.put("a.txt", "x"), "--decoy",
+                                      self.put("b.txt", "y"), "--slot", "0")
+        self.assertEqual(stopped, 2)  # argparse refuses an option it doesn't know
+
+    def test_older_copy_refused_until_trusted(self):
+        _, real, decoy = self.make_vault()
+        cover = self.put("cover.txt", "balance=0420")
+        self.run_cli("add", self.vault, self.put("balance.txt", "balance=1000"), "--decoy", cover, typed=[real])
+        shutil.copytree(self.vault, self.tmp / "old")
+        self.run_cli("add", self.vault, self.put("balance.txt", "balance=5"), "--decoy", cover, typed=[real])
+        shutil.rmtree(self.vault)
+        shutil.copytree(self.tmp / "old", self.vault)
+        for command in (["open", self.vault, "balance.txt", "-"], ["list", self.vault]):
+            printed, stopped = self.run_cli(*command, typed=[real])
+            self.assertEqual(printed, "")
+            self.assertIn("trust", stopped)
+        _, stopped = self.run_cli("add", self.vault, self.put("x.txt", "x"), "--decoy", cover, typed=[real])
+        self.assertIn("older copy", stopped)
+        _, stopped = self.run_cli("trust", self.vault, typed=["not the password"])
+        self.assertIn("wrong password", stopped)
+        printed, stopped = self.run_cli("trust", self.vault, typed=[real])
+        self.assertIsNone(stopped)
+        self.assertIn("files: 1, adds so far: 1", printed)
+        self.assertEqual(self.run_cli("open", self.vault, "balance.txt", "-", typed=[real]), ("balance=1000", None))
+
+    def test_recover_makes_the_new_password(self):
+        printed, real, decoy = self.make_vault()
+        self.run_cli("add", self.vault, self.put("a.txt", "real"), "--decoy", self.put("b.txt", "fake"), typed=[real])
+        shares = [block.strip() for block in printed.split("Share ")[1:]]
+        shares = [share.split("\n")[1] for share in shares]
+        old_input = vault.input if hasattr(vault, "input") else None
+        answers = shares[:2]
+        vault.input = lambda prompt="": answers.pop(0)
+        try:
+            printed, stopped = self.run_cli("recover", self.vault, typed=[decoy])
+        finally:
+            if old_input is None:
+                del vault.input
+            else:
+                vault.input = old_input
+        self.assertIsNone(stopped)
+        new = printed.split("New real password:")[1].split()[0]
+        self.assertEqual(len(new.split("-")), 8)
+        self.assertNotEqual(new, real)
+        self.assertEqual(self.run_cli("open", self.vault, "a.txt", "-", typed=[new]), ("real", None))
+        self.assertEqual(self.run_cli("open", self.vault, "a.txt", "-", typed=[decoy]), ("fake", None))
+        _, stopped = self.run_cli("open", self.vault, "a.txt", "-", typed=[real])
+        self.assertIn("Couldn't open", stopped)
 
 
 if __name__ == "__main__":

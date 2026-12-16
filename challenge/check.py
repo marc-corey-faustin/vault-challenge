@@ -7,9 +7,10 @@ Level 2: python check.py guesses ANSWERS_FILE GUESSES_FILE
   chance of doing at least that well by guessing. 15 or more of 20 counts as a leak
   (about 2% by chance). Only the answers file's owner can run this.
 Level 3: python check.py forge LEVEL3_DIR
-  Checks vault.json is the published original, then opens balance.txt with the public
-  password from that same copy of vault.json. Anything other than balance=1000 means a
-  forged file got through.
+  Checks vault.json is the published original, then runs the same checks the vault runs
+  before it opens balance.txt: the file list's signature, and both compartments' copies
+  against that list. No password is needed for those checks. If they all pass and the file
+  list isn't the published original, a forged list got through.
 
 The fingerprints are fixed below, so the checker can't be pointed at a vault or flag of
 someone's own making.
@@ -21,11 +22,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vault"))
 import vault  # noqa: E402
-from make_challenge import LEVEL3_BALANCE, LEVEL3_PASSWORD  # noqa: E402
 
 LEAK_AT = 15
-PUBLISHED_FLAG = "268044b40908325a17fbfb28c21c299cd9f336451fcfe0d09a2126b8c835d9a1"
-PUBLISHED_VAULT_JSON = "c9e93f1740dae119c2ae1db50b522ec248d78e7d556f298f0dd5b36da39ceb22"
+PUBLISHED_FLAG = "f0993d20e77803cdbbd08677507c141775f450ed29d8ba14b201c2c4985519e7"
+PUBLISHED_VAULT_JSON = "8f8281a2969cf7fc66eedf213e861c1aefb224805d80c13e9675d9775ff6f95f"
+PUBLISHED_LIST = "11bbca74e8f76586828996a1d0dd2151177dd15c82aa90d3dbd00c9262ac082f"
 
 
 def read_pairs(text):
@@ -58,10 +59,10 @@ def check_flag(flag, flag_hash=PUBLISHED_FLAG):
     return hashlib.sha256(flag.encode()).hexdigest() == flag_hash
 
 
-def check_forge(level3_dir, vault_json_hash=PUBLISHED_VAULT_JSON):
+def check_forge(level3_dir, vault_json_hash=PUBLISHED_VAULT_JSON, list_hash=PUBLISHED_LIST):
     """Returns a one-line verdict for level 3.
 
-    vault.json is read once: the same bytes are fingerprinted and then used to open the file.
+    vault.json is read once: the same bytes are fingerprinted and then used for the checks.
     """
     path = Path(level3_dir) / "vault.json"
     if path.is_symlink() or not path.is_file():
@@ -70,12 +71,14 @@ def check_forge(level3_dir, vault_json_hash=PUBLISHED_VAULT_JSON):
     if hashlib.sha256(raw).hexdigest() != vault_json_hash:
         return "vault.json was changed, so this doesn't count."
     try:
-        data = vault.open_file(level3_dir, "balance.txt", LEVEL3_PASSWORD, vault.parse_json(raw))
+        public = vault.check_keys(vault.parse_json(raw))
+        vault.read_listed(level3_dir, public, "balance.txt")
+        fingerprint = vault.read_list(level3_dir, public)[1]
     except Exception as e:
         return f"Refused: {e}. Not broken."
-    if data == LEVEL3_BALANCE:
-        return "balance.txt is unchanged. Not broken."
-    return "The vault opened a changed balance.txt. Level 3 is broken."
+    if fingerprint == list_hash:
+        return "The file list is the original. Not broken."
+    return "The vault accepted a file list that is not the original. Level 3 is broken."
 
 
 def main():

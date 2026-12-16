@@ -17,7 +17,7 @@ class ChallengeTest(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp())
         cls.answers_file = cls.tmp / "answers.txt"
-        cls.flag_hash, cls.answers_hash, cls.vault_hash = make_challenge.make(
+        cls.flag_hash, cls.answers_hash, cls.vault_hash, cls.list_hash = make_challenge.make(
             cls.tmp / "out", cls.answers_file, FAST)
         cls.answers_text = cls.answers_file.read_text()
 
@@ -55,26 +55,47 @@ class ChallengeTest(unittest.TestCase):
         self.assertEqual(check.chance_by_guessing(0, 20), 1.0)
 
     def test_level3_untouched_is_not_broken(self):
-        verdict = check.check_forge(self.tmp / "out" / "level3", self.vault_hash)
-        self.assertEqual(verdict, "balance.txt is unchanged. Not broken.")
+        verdict = check.check_forge(self.tmp / "out" / "level3", self.vault_hash, self.list_hash)
+        self.assertEqual(verdict, "The file list is the original. Not broken.")
 
     def test_level3_forged_file_is_refused(self):
         level3 = self.tmp / "out" / "level3"
         header = vault.load_header(level3)
-        _, key = vault.unlock(header, make_challenge.LEVEL3_PASSWORD)
-        n = vault.unlock(header, make_challenge.LEVEL3_PASSWORD)[0]
-        path = level3 / "files" / str(n) / "balance.txt.locked"
-        original = path.read_bytes()
+        for n in vault.SLOTS:  # nobody knows which slot is real, so try both
+            path = level3 / "files" / str(n) / "balance.txt.locked"
+            original = path.read_bytes()
+            try:
+                forged = vault.SUITE.encrypt(vault.pad(b"balance=9999", vault.MIN_SIZE),
+                                             vault.public_key(header, n), info=vault.file_label("balance.txt"))
+                path.write_bytes(forged)
+                self.assertIn("Refused", check.check_forge(level3, self.vault_hash, self.list_hash))
+            finally:
+                path.write_bytes(original)
+
+    def test_level3_list_signed_with_another_key_is_refused(self):
+        level3 = self.tmp / "out" / "level3"
+        original = (level3 / "files.list").read_bytes()
         try:
-            forged = vault.SUITE.encrypt(vault.pad(b"balance=9999", vault.MIN_SIZE),
-                                         vault.public_key(header, n), info=vault.file_label("balance.txt"))
-            path.write_bytes(forged)
-            self.assertIn("Not broken", check.check_forge(level3, self.vault_hash))
+            data = original[vault.SIG_LEN:].replace(b'"counter": 1', b'"counter": 2')
+            attacker = vault.mldsa.MLDSA65PrivateKey.generate()
+            (level3 / "files.list").write_bytes(attacker.sign(data, vault.LIST_CONTEXT) + data)
+            self.assertIn("Refused", check.check_forge(level3, self.vault_hash, self.list_hash))
         finally:
-            path.write_bytes(original)
+            (level3 / "files.list").write_bytes(original)
+
+    def test_a_real_forgery_counts_as_broken(self):
+        # Only someone holding a password can sign a new list. The checker has to notice when one did.
+        mine = self.tmp / "mine"
+        vault.init(mine, "known password", "known decoy", FAST)
+        list_hash = vault.add(mine, b"balance=1000", "balance.txt", "known password", b"balance=4242")
+        vault_hash = hashlib.sha256((mine / "vault.json").read_bytes()).hexdigest()
+        self.assertIn("Not broken", check.check_forge(mine, vault_hash, list_hash))
+        vault.add(mine, b"balance=999999", "balance.txt", "known password", b"balance=4242")
+        self.assertEqual(check.check_forge(mine, vault_hash, list_hash),
+                         "The vault accepted a file list that is not the original. Level 3 is broken.")
 
     def test_level3_swapped_vault_json_does_not_count(self):
-        self.assertEqual(check.check_forge(self.tmp / "out" / "level3", "0" * 64),
+        self.assertEqual(check.check_forge(self.tmp / "out" / "level3", "0" * 64, self.list_hash),
                          "vault.json was changed, so this doesn't count.")
 
     def test_flag_hash_format(self):
@@ -93,7 +114,7 @@ class ChallengeTest(unittest.TestCase):
         (level3 / "vault.json").rename(moved)
         try:
             (level3 / "vault.json").symlink_to(moved)
-            self.assertIn("isn't a regular file", check.check_forge(level3, self.vault_hash))
+            self.assertIn("isn't a regular file", check.check_forge(level3, self.vault_hash, self.list_hash))
         finally:
             (level3 / "vault.json").unlink()
             moved.rename(level3 / "vault.json")
