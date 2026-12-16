@@ -21,6 +21,7 @@ class VaultTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
         self.real, self.shares = vault.init(self.dir, PASSWORD, DECOY, FAST)
+        self.name_key = vault.unlock(vault.load_header(self.dir), PASSWORD)[3]
 
     def tearDown(self):
         shutil.rmtree(self.dir)
@@ -30,7 +31,7 @@ class VaultTest(unittest.TestCase):
                          os.urandom(len(data)) if decoy is None else decoy)
 
     def locked(self, slot, name):
-        return self.dir / "files" / str(slot) / f"{name}.locked"
+        return self.dir / "files" / str(slot) / f"{vault.file_id(self.name_key, name)}.locked"
 
     def test_round_trip(self):
         self.add(b"api_key=abc123", "broker.txt")
@@ -42,9 +43,11 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(vault.open_file(self.dir, "broker.txt", PASSWORD), b"api_key=REAL")
         self.assertEqual(vault.open_file(self.dir, "broker.txt", DECOY), b"api_key=fake_but_longer")
 
-    def test_decoy_file_is_required(self):
-        with self.assertRaises(TypeError):
-            vault.add(self.dir, b"secret P&L", "pnl.csv", PASSWORD)
+    def test_no_decoy_file_gives_an_empty_one_of_the_same_size(self):
+        vault.add(self.dir, b"x" * 5000, "pnl.csv", PASSWORD)
+        self.assertEqual(vault.open_file(self.dir, "pnl.csv", PASSWORD), b"x" * 5000)
+        self.assertEqual(vault.open_file(self.dir, "pnl.csv", DECOY), b"")
+        self.assertEqual(self.locked(0, "pnl.csv").stat().st_size, self.locked(1, "pnl.csv").stat().st_size)
 
     def test_decoy_too_different_in_size_refused(self):
         with self.assertRaises(ValueError):
@@ -264,7 +267,7 @@ class VaultTest(unittest.TestCase):
             vault.unlock(vault.load_header(self.dir), PASSWORD)
 
     def test_repeated_keys_in_vault_json_refused(self):
-        raw = (self.dir / "vault.json").read_text().replace('"format": 5,', '"format": 5, "format": 5,')
+        raw = (self.dir / "vault.json").read_text().replace('"format": 6,', '"format": 6, "format": 6,')
         (self.dir / "vault.json").write_text(raw)
         with self.assertRaises(ValueError):
             vault.load_header(self.dir)
@@ -337,10 +340,49 @@ class VaultTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             vault.list_files(self.dir, PASSWORD)
 
-    def test_names_differing_only_in_case_refused(self):
+    def test_names_differing_only_in_case_are_separate_files(self):
+        # Files go by their ids on disk now, so names can't clash on disks that ignore case.
         self.add(b"x", "report.pdf")
+        self.add(b"y", "Report.pdf")
+        self.assertEqual(vault.open_file(self.dir, "report.pdf", PASSWORD), b"x")
+        self.assertEqual(vault.open_file(self.dir, "Report.pdf", PASSWORD), b"y")
+        self.assertEqual(vault.list_files(self.dir, PASSWORD), ["Report.pdf", "report.pdf"])
+
+    def test_names_dont_show_without_a_password(self):
+        names = ["broker-api-keys.txt", "q4-pnl.csv", "zebra"]
+        for name in names:
+            self.add(b"data", name)
+        on_disk = b"".join(p.name.encode() + (p.read_bytes() if p.is_file() else b"")
+                           for p in self.dir.rglob("*"))
+        for name in names:
+            for piece in (name, name.split(".")[0]):
+                self.assertNotIn(piece.encode(), on_disk)
+        entries = vault.read_list(self.dir, vault.check_keys(vault.load_header(self.dir)))[0]["files"]
+        self.assertEqual(len({len(e["name"]) for e in entries.values()}), 1)  # lengths don't show either
+        self.assertEqual(vault.list_files(self.dir, DECOY), sorted(names))  # both passwords see the names
+
+    def test_locked_name_moved_to_another_id_fails(self):
+        name_key = vault.unlock(vault.load_header(self.dir), PASSWORD)[3]
+        locked = vault.lock_name(name_key, "a.txt")
+        self.assertEqual(vault.unlock_name(name_key, vault.file_id(name_key, "a.txt"), locked), "a.txt")
+        with self.assertRaises(Exception):
+            vault.unlock_name(name_key, vault.file_id(name_key, "b.txt"), locked)
+
+    def test_file_ids_differ_between_vaults(self):
+        other = Path(tempfile.mkdtemp())
+        try:
+            vault.init(other, "o", "od", FAST)
+            keys = [vault.unlock(vault.load_header(d), pw)[3] for d, pw in ((self.dir, PASSWORD), (other, "o"))]
+            self.assertNotEqual(vault.file_id(keys[0], "a.txt"), vault.file_id(keys[1], "a.txt"))
+        finally:
+            shutil.rmtree(other)
+
+    def test_recover_without_decoy_password_seals_the_decoy(self):
+        self.add(b"real", "a.txt", decoy=b"fake")
+        vault.recover(self.dir, self.shares[:2], "new password")
+        self.assertEqual(vault.open_file(self.dir, "a.txt", "new password"), b"real")
         with self.assertRaises(ValueError):
-            self.add(b"y", "Report.pdf")
+            vault.open_file(self.dir, "a.txt", DECOY)
 
     def test_interrupted_add_leaves_old_version(self):
         self.add(b"version 1", "a.txt", decoy=b"decoy one")
@@ -361,7 +403,7 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(vault.open_file(self.dir, "a.txt", PASSWORD), b"version 1")
         self.assertEqual(vault.open_file(self.dir, "a.txt", DECOY), b"decoy one")
         for n in vault.SLOTS:
-            self.assertEqual([p.name for p in self.locked(n, "a.txt").parent.iterdir()], ["a.txt.locked"])
+            self.assertEqual([p.name for p in self.locked(n, "a.txt").parent.iterdir()], [self.locked(n, "a.txt").name])
 
     def test_init_refuses_a_planted_files_symlink(self):
         outside = Path(tempfile.mkdtemp())
@@ -429,6 +471,55 @@ class VaultTest(unittest.TestCase):
             shutil.rmtree(old.parent)
 
 
+class OnePasswordTest(unittest.TestCase):
+    """A vault with no decoy password has to look the same as one with a decoy password."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def shape(self, folder):
+        """Everything someone without a password can measure: vault.json and files.list field
+        lengths, and each locked file's size."""
+        header = vault.load_header(folder)
+        file_list = vault.read_list(folder, vault.check_keys(header))[0]
+        return ({k: len(json.dumps(v)) for k, v in header.items() if k != "slots"},
+                [{k: len(v) for k, v in s.items()} for s in header["slots"]],
+                sorted(len(e["name"]) for e in file_list["files"].values()),
+                {n: sorted(p.stat().st_size for p in (folder / "files" / str(n)).iterdir()) for n in vault.SLOTS})
+
+    def test_only_the_one_password_opens(self):
+        real, shares = vault.init(self.tmp / "v", PASSWORD, None, FAST)
+        vault.add(self.tmp / "v", b"api_key=abc", "broker.txt", PASSWORD)
+        self.assertEqual(vault.open_file(self.tmp / "v", "broker.txt", PASSWORD), b"api_key=abc")
+        self.assertEqual(vault.unlock(vault.load_header(self.tmp / "v"), PASSWORD)[0], real)
+        with self.assertRaises(ValueError):
+            vault.open_file(self.tmp / "v", "broker.txt", "")
+        vault.recover(self.tmp / "v", shares[:2], "new password")
+        self.assertEqual(vault.open_file(self.tmp / "v", "broker.txt", "new password"), b"api_key=abc")
+
+    def test_looks_the_same_as_a_two_password_vault(self):
+        one, two = self.tmp / "one", self.tmp / "two"
+        vault.init(one, PASSWORD, None, FAST)
+        vault.init(two, PASSWORD, DECOY, FAST)
+        for name, size in (("pnl.csv", 3000), ("keys.txt", 40)):
+            vault.add(one, b"r" * size, name, PASSWORD)
+            vault.add(two, b"r" * size, name, PASSWORD, b"d" * size)
+        self.assertEqual(self.shape(one), self.shape(two))
+        self.assertEqual(sorted(p.name for p in one.iterdir()), sorted(p.name for p in two.iterdir()))
+
+    def test_recovery_rewrites_both_slots(self):
+        _, shares = vault.init(self.tmp / "v", PASSWORD, None, FAST)
+        before = vault.load_header(self.tmp / "v")
+        vault.recover(self.tmp / "v", shares[:2], "new password")
+        after = vault.load_header(self.tmp / "v")
+        for n in vault.SLOTS:
+            self.assertNotEqual(before["slots"][n]["locked_keys"], after["slots"][n]["locked_keys"])
+            self.assertEqual(len(before["slots"][n]["locked_keys"]), len(after["slots"][n]["locked_keys"]))
+
+
 class CommandLineTest(unittest.TestCase):
     """Runs the real command line with the password prompt answered by the test."""
 
@@ -438,7 +529,7 @@ class CommandLineTest(unittest.TestCase):
         self.typed = []  # what the test "types" at each password prompt, in order
         self.old = (vault.init, vault.getpass.getpass, os.environ.get("VAULT_STATE_DIR"), sys.argv)
         real_init = vault.init
-        vault.init = lambda folder, password, decoy: real_init(folder, password, decoy, FAST)
+        vault.init = lambda folder, password, decoy=None: real_init(folder, password, decoy, FAST)
         vault.getpass.getpass = lambda prompt="": self.typed.pop(0)
         os.environ["VAULT_STATE_DIR"] = str(self.tmp / "state")
 
@@ -495,6 +586,17 @@ class CommandLineTest(unittest.TestCase):
         self.assertEqual(self.run_cli("open", self.vault, "pnl.csv", "-", typed=[decoy]), ("fake numbers", None))
         self.assertEqual(self.run_cli("list", self.vault, typed=[decoy]), ("pnl.csv\n", None))
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["cover.csv", "pnl.csv", "state", "v"])
+
+    def test_one_password_vault_from_the_command_line(self):
+        printed, stopped = self.run_cli("init", self.vault, "--one-password")
+        self.assertIsNone(stopped)
+        self.assertNotIn("Decoy password:", printed)
+        real = printed.split("Real password:")[1].split()[0]
+        printed, stopped = self.run_cli("add", self.vault, self.put("pnl.csv", "real numbers"), typed=[real])
+        self.assertIsNone(stopped)
+        self.assertIn("empty file", printed)
+        self.assertEqual(self.run_cli("open", self.vault, "pnl.csv", "-", typed=[real]), ("real numbers", None))
+        self.assertEqual(self.run_cli("list", self.vault, typed=[real]), ("pnl.csv\n", None))
 
     def test_old_slot_and_key_options_are_gone(self):
         self.make_vault()

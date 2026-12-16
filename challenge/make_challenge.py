@@ -54,14 +54,14 @@ def level2(out, settings):
         work = Path(out) / "work" / name
         password = vault.make_password()
         real, _ = vault.init(work, password, vault.make_password(), settings)
-        signer = vault.unlock(vault.load_header(work), password)[2]  # unlock once, add 8 times
+        _, _, signer, name_key = vault.unlock(vault.load_header(work), password)  # unlock once, add 8 times
         for j in range(3):
             size = random.randint(200, 5000)
-            vault.add_unlocked(work, real, signer, os.urandom(size), f"old-{j}.csv", os.urandom(size))
+            vault.add_unlocked(work, real, signer, name_key, os.urandom(size), f"old-{j}.csv", os.urandom(size))
         shutil.copytree(work, Path(out) / "before" / name)
         for j in range(5):
             size = random.randint(200, 5000)
-            vault.add_unlocked(work, real, signer, os.urandom(size), f"pnl-{j}.csv", os.urandom(size))
+            vault.add_unlocked(work, real, signer, name_key, os.urandom(size), f"pnl-{j}.csv", os.urandom(size))
         shutil.copytree(work, Path(out) / "after" / name)
         lines.append(f"{name} {real}")
     shutil.rmtree(Path(out) / "work")

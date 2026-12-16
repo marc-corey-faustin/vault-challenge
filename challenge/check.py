@@ -8,8 +8,8 @@ Level 2: python check.py guesses ANSWERS_FILE GUESSES_FILE
   (about 2% by chance). Only the answers file's owner can run this.
 Level 3: python check.py forge LEVEL3_DIR
   Checks vault.json is the published original, then runs the same checks the vault runs
-  before it opens balance.txt: the file list's signature, and both compartments' copies
-  against that list. No password is needed for those checks. If they all pass and the file
+  before it opens a file: the file list's signature, and both compartments' copies of every
+  listed file against that list (file names are hidden, so every file is checked). No password is needed for those checks. If they all pass and the file
   list isn't the published original, a forged list got through.
 
 The fingerprints are fixed below, so the checker can't be pointed at a vault or flag of
@@ -72,8 +72,9 @@ def check_forge(level3_dir, vault_json_hash=PUBLISHED_VAULT_JSON, list_hash=PUBL
         return "vault.json was changed, so this doesn't count."
     try:
         public = vault.check_keys(vault.parse_json(raw))
-        vault.read_listed(level3_dir, public, "balance.txt")
-        fingerprint = vault.read_list(level3_dir, public)[1]
+        file_list, fingerprint = vault.read_list(level3_dir, public)
+        for fid in file_list["files"]:
+            vault.read_listed(level3_dir, public, fid)
     except Exception as e:
         return f"Refused: {e}. Not broken."
     if fingerprint == list_hash:

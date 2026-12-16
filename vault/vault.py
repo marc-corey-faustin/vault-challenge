@@ -9,6 +9,10 @@ Layers:
    breaking both ML-KEM-768 and X25519.
 3. One key per file: HPKE makes a fresh AES-256-GCM key for every file. The file's name is
    bound in, so a locked file can't be renamed or swapped for another one.
+   Hidden names: on disk and in the file list a file goes by a random-looking id, made from
+   its name with a key that's locked inside both slots. The name itself is stored locked
+   with that key and padded to 100 bytes, so without a password the names and their lengths
+   don't show.
 4. Recovery: at setup the vault makes a random recovery key and splits it into 3 word lists
    (SLIP-39, Trezor's shamir-mnemonic library). Any 2 of them reset the real password.
 5. Decoy: the vault has two compartments (slots) that look the same. The real password opens
@@ -16,6 +20,10 @@ Layers:
    add writes both slots with the same name and padded size, in random order, so two
    copies of the vault from different days don't show which slot is in use. Recovery
    rewrites both slots too. The decoy file has to be a believable file you give it.
+   One-password vaults: `init --one-password` locks the second slot with a random key that
+   is thrown away, and adds without --decoy fill it with an empty file padded to the same
+   size. On disk that looks the same as a vault with a decoy password, so having the vault
+   doesn't show whether you hold a second password.
 6. Signatures: ML-DSA-65 signs both slots' public keys at setup, and a file list holding
    every locked file's SHA-256 and a counter after each add. The signing key is locked inside
    both slots, next to their other keys, so there is no key file to steal and no slot number
@@ -28,15 +36,16 @@ Layers:
    older copy of the whole folder doesn't open here. `trust` accepts the current copy on purpose.
 
 Limits: on a computer that has never seen the vault, an older copy of the whole folder still
-opens. Every vault has exactly two compartments, so the decoy password hides which one is
-real, not that a decoy exists. Recovery resets the password, not the keys: someone holding
-an old vault.json and the old password can still open files. Either password can add files,
+opens. Every vault has exactly two slots, so anyone who knows the vault knows a second slot
+exists; they can't tell from the files whether anyone has its password. Recovery resets the
+password, not the keys: someone holding an old vault.json and the old password can still
+open files. Either password can add files,
 so a person you give the decoy password to can add or replace files in both compartments.
 Add with the real password: the password you type decides which compartment gets your file.
 
 Usage:
-  python vault.py init    VAULT_DIR
-  python vault.py add     VAULT_DIR FILE --decoy DECOY_FILE [--name NAME]
+  python vault.py init    VAULT_DIR [--one-password]
+  python vault.py add     VAULT_DIR FILE [--decoy DECOY_FILE] [--name NAME]
   python vault.py open    VAULT_DIR NAME OUT_FILE     (OUT_FILE - prints the file instead of saving it)
   python vault.py list    VAULT_DIR
   python vault.py recover VAULT_DIR
@@ -47,6 +56,7 @@ import argparse
 import base64
 import getpass
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -66,7 +76,7 @@ from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 import shamir_mnemonic
 from shamir_mnemonic.wordlist import WORDLIST
 
-FORMAT = 5
+FORMAT = 6
 # 404 to 762 ms for one unlock on Marc's Mac, still under a second.
 DEFAULT_ARGON2 = {"memory_mib": 256, "passes": 3, "lanes": 1}
 # vault.json is checked against these before any hashing, so an edited file can't make unlock hang.
@@ -76,8 +86,11 @@ SLOTS = (0, 1)
 SIG_LEN = 3309  # ML-DSA-65 signature size in bytes
 MIN_SIZE = 1024  # files are padded to 1 KB, 2 KB, 4 KB, ... so sizes give little away
 NAME_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
-KEYS_CONTEXT = b"vault-v5 keys"
-LIST_CONTEXT = b"vault-v5 file list"
+NAME_MAX = 100  # names are padded to this many bytes before they're locked
+ID_OK = re.compile(r"[0-9a-f]{32}")
+KEYS_CONTEXT = b"vault-v6 keys"
+LIST_CONTEXT = b"vault-v6 file list"
+SECRET_LEN = 64 + 32 + 32 + 32  # ML-KEM seed, X25519 key, ML-DSA seed, name key
 PASSWORD_WORDS = 8  # 8 words from a 1,024-word list is 80 bits
 MAX_JSON = 10_000_000  # bytes; vault.json and files.list are far smaller
 MAX_FILE = 2 ** 30  # largest file the vault takes, 1 GiB
@@ -303,7 +316,8 @@ def load_header(vault_dir):
 
 
 def read_list(vault_dir, public):
-    """The signed file list: a counter and, for each name, the SHA-256 of both slots' files.
+    """The signed file list: a counter and, for each file id, the SHA-256 of both slots' files
+    and the file's locked name. Checking it needs no password.
 
     Returns (list, its fingerprint).
     """
@@ -316,10 +330,11 @@ def read_list(vault_dir, public):
     if not (isinstance(file_list, dict) and type(file_list.get("counter")) is int
             and isinstance(file_list.get("files"), dict)):
         raise ValueError("files.list is malformed")
-    for name, hashes in file_list["files"].items():
-        check_name(name)
-        if not (isinstance(hashes, list) and len(hashes) == len(SLOTS)
-                and all(isinstance(h, str) for h in hashes)):
+    for file_id, entry in file_list["files"].items():
+        if not (ID_OK.fullmatch(file_id) and isinstance(entry, dict)
+                and set(entry) == {"copies", "name"} and isinstance(entry["name"], str)
+                and isinstance(entry["copies"], list) and len(entry["copies"]) == len(SLOTS)
+                and all(isinstance(h, str) for h in entry["copies"])):
             raise ValueError("files.list is malformed")
     return file_list, hashlib.sha256(blob[SIG_LEN:]).hexdigest()
 
@@ -344,10 +359,38 @@ def check_name(name):
     return name
 
 
-def init(vault_dir, password, decoy_password, settings=DEFAULT_ARGON2):
+def sub_key(name_key, purpose):
+    """Two keys from one: one makes file ids, the other locks names."""
+    return hmac.new(name_key, b"vault-v6 " + purpose, hashlib.sha256).digest()
+
+
+def file_id(name_key, name):
+    """The id a file goes by on disk and in the file list. Without the name key it says nothing."""
+    return hmac.new(sub_key(name_key, b"id"), check_name(name).encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def lock_name(name_key, name):
+    nonce = os.urandom(12)
+    padded = check_name(name).encode().ljust(NAME_MAX, b"\0")
+    return b64(nonce + AESGCM(sub_key(name_key, b"name")).encrypt(nonce, padded, file_id(name_key, name).encode()))
+
+
+def unlock_name(name_key, fid, locked):
+    """The name behind a file id. A locked name moved to another id fails."""
+    blob = unb64(locked)
+    name = AESGCM(sub_key(name_key, b"name")).decrypt(blob[:12], blob[12:], fid.encode())
+    name = name.rstrip(b"\0").decode()
+    if file_id(name_key, name) != fid:
+        raise ValueError("a locked name doesn't match its file id")
+    return name
+
+
+def init(vault_dir, password, decoy_password=None, settings=DEFAULT_ARGON2):
     """Make a vault. Returns (real slot number, 3 recovery shares).
 
-    The signing key is locked inside both slots, next to their other keys.
+    The signing key and the name key are locked inside both slots, next to their other keys.
+    With no decoy password, the second slot is locked with a random key that is thrown away.
+    Its locked keys are the same size as any other, so the vault looks the same either way.
     """
     if password == decoy_password:
         raise ValueError("the real and decoy passwords must be different")
@@ -368,7 +411,7 @@ def init(vault_dir, password, decoy_password, settings=DEFAULT_ARGON2):
     finally:
         os.close(top)
     signing_key = mldsa.MLDSA65PrivateKey.generate()
-    seed = signing_key.private_bytes_raw()
+    seed = signing_key.private_bytes_raw() + os.urandom(32)  # signing seed, then the name key
     header = {"format": FORMAT, "argon2": dict(settings, salt=b64(os.urandom(16))),
               "sign_public": b64(signing_key.public_key().public_bytes_raw()), "slots": []}
     check_settings(header["argon2"])
@@ -387,8 +430,8 @@ def init(vault_dir, password, decoy_password, settings=DEFAULT_ARGON2):
     for n in SLOTS:
         pw = password if n == real else decoy_password
         slot = header["slots"][n]
-        slot["locked_keys"] = lock_keys(password_key(pw, header["argon2"]),
-                                        secrets_by_slot[n], header, n)
+        key = os.urandom(32) if pw is None else password_key(pw, header["argon2"])
+        slot["locked_keys"] = lock_keys(key, secrets_by_slot[n], header, n)
         slot["recovery_locked_keys"] = lock_keys(recovery_keys[n], secrets_by_slot[n], header, n)
     save_header(vault_dir, header)
     write_list(vault_dir, signing_key, {"counter": 0, "files": {}})
@@ -410,17 +453,19 @@ def private_key(secret):
 
 
 def signing_private_key(secret):
-    return mldsa.MLDSA65PrivateKey.from_seed_bytes(secret[96:])
+    return mldsa.MLDSA65PrivateKey.from_seed_bytes(secret[96:128])
 
 
 def unlock(header, password):
-    """Return (slot number, private key, signing key) for the slot this password opens."""
+    """Return (slot number, private key, signing key, name key) for the slot this password opens."""
     n, secret = find_slot(password_key(password, header["argon2"]), "locked_keys", header)
-    return n, private_key(secret), signing_private_key(secret)
+    if len(secret) != SECRET_LEN:
+        raise ValueError("unknown vault format")
+    return n, private_key(secret), signing_private_key(secret), secret[128:]
 
 
 def file_label(name):
-    return b"vault-v5|file|" + check_name(name).encode()
+    return b"vault-v6|file|" + check_name(name).encode()
 
 
 def padded_size(n):
@@ -442,7 +487,7 @@ def unpad(blob):
     return blob[8:8 + length]
 
 
-def add(vault_dir, data, name, password, decoy_data, last_list=None):
+def add(vault_dir, data, name, password, decoy_data=None, last_list=None):
     """Lock `data` into the slot `password` opens and `decoy_data` into the other slot.
 
     Use the real password: the password you give decides which slot gets `data`. Returns the
@@ -450,16 +495,18 @@ def add(vault_dir, data, name, password, decoy_data, last_list=None):
     """
     header = load_header(vault_dir)
     check_keys(header)
-    slot, _, signer = unlock(header, password)
-    return add_unlocked(vault_dir, slot, signer, data, name, decoy_data, last_list)
+    slot, _, signer, name_key = unlock(header, password)
+    return add_unlocked(vault_dir, slot, signer, name_key, data, name, decoy_data, last_list)
 
 
-def add_unlocked(vault_dir, slot, signer, data, name, decoy_data, last_list=None):
+def add_unlocked(vault_dir, slot, signer, name_key, data, name, decoy_data=None, last_list=None):
     """Lock `data` into `slot` and `decoy_data` into the other slot, signing with `signer`.
 
-    `slot` and `signer` come from unlock(). The decoy has to be a believable file of your own:
-    random bytes would give it away the moment someone opens it. Both get the same name and
-    padded size, are written in random order, and both are recorded in the signed file list.
+    `slot`, `signer` and `name_key` come from unlock(). The decoy has to be a believable file of
+    your own: random bytes would give it away the moment someone opens it. With no decoy (a
+    one-password vault) the other slot gets an empty file padded to the same size. Both go
+    under the same file id with the same padded size, are written in random order, and both
+    are recorded in the signed file list.
 
     `last_list` is the fingerprint this computer saw last (the command line keeps it in
     ~/.vault-state). If given, an older file list put back into the vault is refused instead
@@ -468,52 +515,52 @@ def add_unlocked(vault_dir, slot, signer, data, name, decoy_data, last_list=None
     name = check_name(name)
     if slot not in SLOTS:
         raise ValueError("slot must be 0 or 1")
-    if max(len(data), len(decoy_data)) > MAX_FILE:
-        raise ValueError("files over 1 GiB aren't supported")
-    if padded_size(len(data)) != padded_size(len(decoy_data)):
+    if decoy_data is None:
+        decoy_data = b""
+    elif padded_size(len(data)) != padded_size(len(decoy_data)):
         raise ValueError("the real and decoy files are too different in size: they must pad to "
                          f"the same size ({padded_size(len(data))} vs {padded_size(len(decoy_data))} bytes)")
+    if len(data) > MAX_FILE:
+        raise ValueError("files over 1 GiB aren't supported")
     header = load_header(vault_dir)
     public = check_keys(header)
     if signer.public_key().public_bytes_raw() != public.public_bytes_raw():
         raise ValueError("this signing key doesn't belong to this vault")
     file_list, fingerprint = read_list(vault_dir, public)
     check_last(fingerprint, last_list)
-    for other in file_list["files"]:
-        if other != name and other.casefold() == name.casefold():
-            raise ValueError(f"{name} clashes with {other} on disks that ignore upper/lower case")
+    fid = file_id(name_key, name)
     size = padded_size(len(data))
     contents = {slot: data, 1 - slot: decoy_data}
     order = list(SLOTS)
     secrets.SystemRandom().shuffle(order)
     locked = {n: SUITE.encrypt(pad(contents[n], size), public_key(header, n), info=file_label(name))
               for n in order}
-    write_files(vault_dir, [(("files", str(n), f"{name}.locked"), locked[n]) for n in order])
-    hashes = {n: hashlib.sha256(locked[n]).hexdigest() for n in SLOTS}
-    file_list["files"][name] = [hashes[n] for n in SLOTS]
+    write_files(vault_dir, [(("files", str(n), f"{fid}.locked"), locked[n]) for n in order])
+    file_list["files"][fid] = {"copies": [hashlib.sha256(locked[n]).hexdigest() for n in SLOTS],
+                               "name": lock_name(name_key, name)}
     file_list["counter"] += 1
     return write_list(vault_dir, signer, file_list)
 
 
-def read_listed(vault_dir, public, name, last_list=None):
-    """Read both slots' copies of a file: each must be the exact version in the signed file list.
+def read_listed(vault_dir, public, fid, last_list=None):
+    """Read both slots' copies of a file by its id: each must be the exact version in the signed list.
 
     Both slots are read and checked every time, whichever password was used, so access times
     and a tampered copy in one slot don't show which slot is real.
     """
     file_list, fingerprint = read_list(vault_dir, public)
     check_last(fingerprint, last_list)
-    listed = file_list["files"].get(name)
-    copies = [read_file(vault_dir, "files", str(m), f"{name}.locked", limit=MAX_LOCKED)
+    listed = file_list["files"].get(fid)
+    copies = [read_file(vault_dir, "files", str(m), f"{fid}.locked", limit=MAX_LOCKED)
               if listed is not None else b"" for m in SLOTS]
-    if listed is None or any(hashlib.sha256(copies[m]).hexdigest() != listed[m] for m in SLOTS):
-        raise ValueError(f"{name} isn't the version in the vault's signed file list")
+    if listed is None or any(hashlib.sha256(copies[m]).hexdigest() != listed["copies"][m] for m in SLOTS):
+        raise ValueError("that file isn't the version in the vault's signed file list")
     return copies
 
 
-def open_locked(vault_dir, header, public, n, key, name, last_list=None):
+def open_locked(vault_dir, header, public, n, key, name_key, name, last_list=None):
     """Open one file from slot `n`. Both slots' copies are checked, only this one is decrypted."""
-    copies = read_listed(vault_dir, public, name, last_list)
+    copies = read_listed(vault_dir, public, file_id(name_key, name), last_list)
     return unpad(SUITE.decrypt(copies[n], key, info=file_label(name)))
 
 
@@ -522,34 +569,36 @@ def open_file(vault_dir, name, password, header=None, last_list=None):
     name = check_name(name)
     header = header if header is not None else load_header(vault_dir)
     public = check_keys(header)
-    n, key, _ = unlock(header, password)
-    return open_locked(vault_dir, header, public, n, key, name, last_list)
+    n, key, _, name_key = unlock(header, password)
+    return open_locked(vault_dir, header, public, n, key, name_key, name, last_list)
 
 
 def current_list(vault_dir, password):
-    """Return (file list, its fingerprint) once either password has unlocked the vault.
+    """Return (file list, its fingerprint, name key) once either password has unlocked the vault.
 
     Unlocking proves vault.json's signing key is the vault's own, so a swapped-in key and
     file list can't fake the listing.
     """
     header = load_header(vault_dir)
     public = check_keys(header)
-    unlock(header, password)
-    return read_list(vault_dir, public)
+    name_key = unlock(header, password)[3]
+    return (*read_list(vault_dir, public), name_key)
 
 
 def list_files(vault_dir, password, last_list=None):
     """Names from the signed file list, so a deleted file still shows up (and then won't open)."""
-    file_list, fingerprint = current_list(vault_dir, password)
+    file_list, fingerprint, name_key = current_list(vault_dir, password)
     check_last(fingerprint, last_list)
-    return sorted(file_list["files"])
+    return sorted(unlock_name(name_key, fid, entry["name"]) for fid, entry in file_list["files"].items())
 
 
-def recover(vault_dir, shares, new_password, decoy_password):
+def recover(vault_dir, shares, new_password, decoy_password=None):
     """Use 2 of the 3 shares to set a new real password.
 
     Asks for the decoy password too, because both slots' locked keys are rewritten: changing
     only the real one would show which slot is real to anyone with copies from before and after.
+    With no decoy password (a one-password vault) the other slot is locked again with a new
+    random key that is thrown away. If that vault did have a decoy password, it stops working.
     Fewer than 2 shares raise MnemonicError. Shares from another vault raise ValueError.
     """
     if new_password == decoy_password:
@@ -558,11 +607,14 @@ def recover(vault_dir, shares, new_password, decoy_password):
     check_keys(header)
     n, secret = find_slot(shamir_mnemonic.combine_mnemonics(shares),
                           "recovery_locked_keys", header)
-    decoy_key = password_key(decoy_password, header["argon2"])
-    try:
-        decoy_secret = unlock_keys(decoy_key, header["slots"][1 - n]["locked_keys"], header, 1 - n)
-    except Exception:
-        raise ValueError("that isn't the decoy password") from None
+    if decoy_password is None:
+        decoy_key, decoy_secret = os.urandom(32), os.urandom(SECRET_LEN)
+    else:
+        decoy_key = password_key(decoy_password, header["argon2"])
+        try:
+            decoy_secret = unlock_keys(decoy_key, header["slots"][1 - n]["locked_keys"], header, 1 - n)
+        except Exception:
+            raise ValueError("that isn't the decoy password") from None
     header["slots"][n]["locked_keys"] = lock_keys(password_key(new_password, header["argon2"]),
                                                   secret, header, n)
     header["slots"][1 - n]["locked_keys"] = lock_keys(decoy_key, decoy_secret, header, 1 - n)
@@ -597,18 +649,18 @@ def bench(runs=5, size=100_000):
         real, shares = init(tmp, password, decoy)
         header = load_header(tmp)
         sign_public = check_keys(header)
-        _, priv, signer = unlock(header, password)
-        add_unlocked(tmp, real, signer, data, "x", os.urandom(size))
-        locked = (Path(tmp) / "files" / str(real) / "x.locked").read_bytes()
+        _, priv, signer, name_key = unlock(header, password)
+        add_unlocked(tmp, real, signer, name_key, data, "x", os.urandom(size))
+        locked = (Path(tmp) / "files" / str(real) / f"{file_id(name_key, 'x')}.locked").read_bytes()
         real_ms, decoy_ms = alternate_ms(lambda: unlock(header, password),
                                          lambda: unlock(header, decoy), runs)
         rows = [
             ("Unlock the vault (Argon2id 256 MiB, 3 passes)", real_ms),
             ("Unlock with the decoy password (timed taking turns with the real one)", decoy_ms),
             (f"Add one {size // 1000} KB file (both slots, encrypted and signed; password not included)",
-             median_ms(lambda: add_unlocked(tmp, real, signer, data, "x", os.urandom(size)), runs)),
+             median_ms(lambda: add_unlocked(tmp, real, signer, name_key, data, "x", os.urandom(size)), runs)),
             (f"Open one {size // 1000} KB file (check signed list, decrypt; password not included)",
-             median_ms(lambda: open_locked(tmp, header, sign_public, real, priv, "x"), runs)),
+             median_ms(lambda: open_locked(tmp, header, sign_public, real, priv, name_key, "x"), runs)),
             ("Recover with 2 of 3 shares and set a new password (both slots rewritten)",
              median_ms(lambda: recover(tmp, shares[:2], password, decoy), runs)),
         ]
@@ -648,12 +700,16 @@ CLEAR_NOTE = "When you've saved them, clear this window (Cmd+K in Terminal) so t
 def main():
     parser = argparse.ArgumentParser(description="Vault: Argon2id + X-Wing + one key per file.")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("init").add_argument("vault")
+    p = sub.add_parser("init")
+    p.add_argument("vault")
+    p.add_argument("--one-password", action="store_true",
+                   help="no decoy password; the vault still looks like one that has one")
     p = sub.add_parser("add")
     p.add_argument("vault")
     p.add_argument("file")
-    p.add_argument("--decoy", required=True,
-                   help="a believable file of yours for the decoy slot, close in size")
+    p.add_argument("--decoy",
+                   help="a believable file of yours for the decoy slot, close in size. Leave it "
+                        "out only if this vault has no decoy password")
     p.add_argument("--name")
     p = sub.add_parser("open")
     p.add_argument("vault")
@@ -674,15 +730,22 @@ def run(args):
     if args.cmd == "bench":
         return bench()
     if args.cmd == "init":
-        password, decoy = make_password(), make_password()
+        password = make_password()
+        decoy = None if args.one_password else make_password()
         _, shares = init(args.vault, password, decoy)
         header = load_header(args.vault)
         remember(header, read_list(args.vault, check_keys(header))[1])
         print(f"Vault made in {args.vault}\n")
         print(f"Real password:  {password}")
-        print(f"Decoy password: {decoy}\n")
-        print("The vault made these for you, because a made-up password is the easiest way in.")
-        print("Save both in a password manager or on paper now. They are shown only this once.\n")
+        if decoy is None:
+            print("\nThis vault has no decoy password. Its second compartment is locked with a key")
+            print("nobody has. On disk it looks the same as a vault with a decoy password.\n")
+            print("The vault made the password for you, because a made-up one is the easiest way in.")
+            print("Save it in a password manager or on paper now. It is shown only this once.\n")
+        else:
+            print(f"Decoy password: {decoy}\n")
+            print("The vault made these for you, because a made-up password is the easiest way in.")
+            print("Save both in a password manager or on paper now. They are shown only this once.\n")
         print("Recovery shares. Write each one down and keep them in 3 different places.")
         print("Any 2 can reset your real password and can open your real files, so guard them")
         print("like your password. They are shown only this once.\n")
@@ -695,12 +758,19 @@ def run(args):
     last = last_seen(header)
     if args.cmd == "add":
         name = args.name or Path(args.file).name
+        decoy = Path(args.decoy).read_bytes() if args.decoy else None
         new = add(args.vault, Path(args.file).read_bytes(), name, ask_password("Real password: "),
-                  Path(args.decoy).read_bytes(), last)
+                  decoy, last)
         remember(header, new)
         print(f"Locked {name}")
-        print(f"{args.file} and {args.decoy} are still on this computer, unlocked. Delete them "
-              f"yourself once you've checked that the vault opens {name}.")
+        if args.decoy:
+            print(f"{args.file} and {args.decoy} are still on this computer, unlocked. Delete them "
+                  f"yourself once you've checked that the vault opens {name}.")
+        else:
+            print("No --decoy given, so the decoy compartment got an empty file. If this vault has a "
+                  f"decoy password, {name} opens empty with it, which gives the decoy away.")
+            print(f"{args.file} is still on this computer, unlocked. Delete it yourself once you've "
+                  f"checked that the vault opens {name}.")
     elif args.cmd == "open":
         try:
             data = open_file(args.vault, args.name, ask_password(), header, last)
@@ -724,12 +794,19 @@ def run(args):
     elif args.cmd == "recover":
         shares = [input(f"Paste share {i}: ").strip() for i in (1, 2)]
         password = make_password()
-        recover(args.vault, shares, password, ask_password("Decoy password: "))
+        decoy = ask_password("Decoy password (press Enter if this vault has none): ")
+        if not decoy:
+            decoy = None
+            if input("No decoy password. If this vault has one, it will stop working for good. "
+                     "Type yes to go on: ").strip() != "yes":
+                sys.exit("Stopped: nothing was changed.")
+        recover(args.vault, shares, password, decoy)
         print(f"\nNew real password: {password}\n")
-        print("Save it now. It is shown only this once. Your shares and decoy password still work.")
+        print("Save it now. It is shown only this once. Your shares still work"
+              + (", and so does your decoy password." if decoy else "."))
         print(CLEAR_NOTE)
     elif args.cmd == "trust":
-        file_list, fingerprint = current_list(args.vault, ask_password())
+        file_list, fingerprint, _ = current_list(args.vault, ask_password())
         remember(header, fingerprint)
         print(f"This computer now trusts this copy of the vault (files: {len(file_list['files'])}, "
               f"adds so far: {file_list['counter']}).")

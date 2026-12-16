@@ -31,15 +31,15 @@ def snapshot(vault_dir):
                 for p in (Path(vault_dir) / "files" / str(n)).iterdir()} for n in vault.SLOTS}
 
 
-def real_slot_only(vault_dir, data, name, slot, signer):
+def real_slot_only(vault_dir, data, name, slot, keys):
     header = vault.load_header(vault_dir)
     locked = vault.SUITE.encrypt(vault.pad(data, len(data)), vault.public_key(header, slot),
                                  info=vault.file_label(name))
-    (Path(vault_dir) / "files" / str(slot) / f"{name}.locked").write_bytes(locked)
+    (Path(vault_dir) / "files" / str(slot) / f"{vault.file_id(keys[1], name)}.locked").write_bytes(locked)
 
 
-def as_built(vault_dir, data, name, slot, signer):
-    vault.add_unlocked(vault_dir, slot, signer, data, name, os.urandom(len(data)))
+def as_built(vault_dir, data, name, slot, keys):
+    vault.add_unlocked(vault_dir, slot, keys[0], keys[1], data, name, os.urandom(len(data)))
 
 
 def guess(scores):
@@ -53,12 +53,12 @@ def trial(add_file):
     tmp = tempfile.mkdtemp()
     try:
         real, _ = vault.init(tmp, "real password", "decoy password", FAST)
-        signer = vault.unlock(vault.load_header(tmp), "real password")[2]
+        keys = vault.unlock(vault.load_header(tmp), "real password")[2:]  # signing key, name key
         for i in range(FILES_BEFORE):
-            add_file(tmp, os.urandom(random.randint(200, 5000)), f"old-{i}.csv", real, signer)
+            add_file(tmp, os.urandom(random.randint(200, 5000)), f"old-{i}.csv", real, keys)
         before = snapshot(tmp)
         for i in range(FILES_BETWEEN):
-            add_file(tmp, os.urandom(random.randint(200, 5000)), f"pnl-{i}.csv", real, signer)
+            add_file(tmp, os.urandom(random.randint(200, 5000)), f"pnl-{i}.csv", real, keys)
         after = snapshot(tmp)
         changes = [sum(after[n].get(f) != before[n].get(f) for f in after[n]) for n in vault.SLOTS]
         newest = [max(t for _, t in after[n].values()) if after[n] else 0 for n in vault.SLOTS]

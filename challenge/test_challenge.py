@@ -61,8 +61,9 @@ class ChallengeTest(unittest.TestCase):
     def test_level3_forged_file_is_refused(self):
         level3 = self.tmp / "out" / "level3"
         header = vault.load_header(level3)
+        (fid,) = vault.read_list(level3, vault.check_keys(header))[0]["files"]  # the one file there
         for n in vault.SLOTS:  # nobody knows which slot is real, so try both
-            path = level3 / "files" / str(n) / "balance.txt.locked"
+            path = level3 / "files" / str(n) / f"{fid}.locked"
             original = path.read_bytes()
             try:
                 forged = vault.SUITE.encrypt(vault.pad(b"balance=9999", vault.MIN_SIZE),

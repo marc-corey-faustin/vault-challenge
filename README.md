@@ -47,10 +47,12 @@ Check it: `python challenge/check.py forge levels/level3`
 - Malware on your unlocked computer can read a password as you type it. Nothing in the vault stops that.
 - Recovery resets the password, not the keys. Someone holding an old `vault.json` and the old password can still open files.
 - Any 2 recovery shares open the real files on their own, without a password. Guard them like the password. Recovering also needs the decoy password, because both compartments get rewritten.
-- File names, how many files there are, how often you add, and each file's size class (1 KB, 2 KB, 4 KB...) are visible without a password.
+- How many files there are, how often you add, and each file's size class (1 KB, 2 KB, 4 KB...) are visible without a password. Replacing a file shows too, because it keeps its id.
+- File names are hidden without a password, but either password shows all of them, because each real file and its decoy share a name. Pick names that fit the decoy too.
 - On a computer that has never seen the vault, putting back an older `files.list` together with older copies of some files makes those older versions open. That's the same as restoring an old copy of the folder.
 - If an add is interrupted between its last steps, that file may not open until you add it again.
-- Every vault has exactly two compartments. The decoy password hides which one is real, not that a decoy exists.
+- Every vault has exactly two compartments. A vault made with `init --one-password` locks the second one with a key nobody has, and looks the same on disk as a vault with a decoy password. So the files don't show whether you hold a second password, and they can't prove you don't.
+- In a vault with a decoy password, always add with `--decoy`. Without it the decoy compartment gets an empty file, and whoever opens it with the decoy password sees that.
 - The decoy only fools anyone if its files are believable. The vault won't make them up for you.
 
 ## Fixed after review
