@@ -96,6 +96,12 @@ The format 5 challenge files were retired with this change. Nobody had broken a 
 - Report findings privately to marc@twosecondsites.com. Please give me time to fix a bug before you post it.
 - Anyone who breaks a level gets their name here. There is no money prize.
 
+## Copyright and use
+
+Copyright (c) 2026 Marc-Corey Faustin. All rights reserved.
+
+You may clone this repo to try the challenge and to report bugs. You may not republish this code or the challenge, in whole or in part, as your own work.
+
 ## Hall of fame
 
 Nobody yet.
