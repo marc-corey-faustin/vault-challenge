@@ -173,6 +173,33 @@ class VaultTest(unittest.TestCase):
         finally:
             shutil.rmtree(other)
 
+    def test_swapped_or_edited_locked_keys_refused(self):
+        # Locked keys are signed, so moving or editing one without the signing key is refused,
+        # even though the file contents still decrypt. Recovery can't be broken this way either.
+        for field in ("locked_keys", "recovery_locked_keys"):
+            original = vault.load_header(self.dir)
+            swapped = vault.load_header(self.dir)
+            a, b = swapped["slots"][0][field], swapped["slots"][1][field]
+            swapped["slots"][0][field], swapped["slots"][1][field] = b, a
+            (self.dir / "vault.json").write_text(json.dumps(swapped))
+            with self.assertRaises(ValueError):
+                vault.check_keys(vault.load_header(self.dir))
+            edited = vault.load_header(self.dir)
+            blob = bytearray(vault.unb64(edited["slots"][0][field]))
+            blob[20] ^= 1
+            edited["slots"][0][field] = vault.b64(bytes(blob))
+            (self.dir / "vault.json").write_text(json.dumps(edited))
+            with self.assertRaises(ValueError):
+                vault.check_keys(vault.load_header(self.dir))
+            (self.dir / "vault.json").write_text(json.dumps(original))
+            vault.check_keys(vault.load_header(self.dir))
+
+    def test_recover_resigns_so_the_vault_still_opens(self):
+        self.add(b"api_key=abc123", "broker.txt", decoy=b"api_key=fake")
+        vault.recover(self.dir, self.shares[:2], "new password one", DECOY)
+        vault.check_keys(vault.load_header(self.dir))
+        self.assertEqual(vault.open_file(self.dir, "broker.txt", "new password one"), b"api_key=abc123")
+
     def test_slots_look_alike(self):
         self.add(b"short", "a.txt", decoy=b"a much longer decoy value")
         self.add(b"x" * 5000, "b.txt")

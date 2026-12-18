@@ -251,11 +251,18 @@ def keys_label(header, n):
 
 
 def keys_message(header):
-    """What the keys signature covers: the settings and both slots' public keys."""
+    """What the keys signature covers: the settings, both slots' public keys and their locked keys.
+
+    The locked keys are covered too, so nobody can swap a slot's password lock or recovery lock
+    into the other slot, or break recovery, without the signing key.
+    """
     return json.dumps({"format": header["format"], "argon2": header["argon2"],
                        "sign_public": header["sign_public"],
                        "slots": [{"mlkem_public": s["mlkem_public"],
-                                  "x25519_public": s["x25519_public"]} for s in header["slots"]]},
+                                  "x25519_public": s["x25519_public"],
+                                  "locked_keys": s["locked_keys"],
+                                  "recovery_locked_keys": s["recovery_locked_keys"]}
+                                 for s in header["slots"]]},
                       sort_keys=True).encode()
 
 
@@ -424,7 +431,6 @@ def init(vault_dir, password, decoy_password=None, settings=DEFAULT_ARGON2):
             "x25519_public": b64(x_key.public_key().public_bytes_raw()),
         })
         secrets_by_slot.append(mlkem_key.private_bytes_raw() + x_key.private_bytes_raw() + seed)
-    header["keys_signature"] = b64(signing_key.sign(keys_message(header), KEYS_CONTEXT))
     real = secrets.randbelow(2)
     recovery_keys = [os.urandom(32), os.urandom(32)]  # the decoy's is thrown away
     for n in SLOTS:
@@ -433,6 +439,7 @@ def init(vault_dir, password, decoy_password=None, settings=DEFAULT_ARGON2):
         key = os.urandom(32) if pw is None else password_key(pw, header["argon2"])
         slot["locked_keys"] = lock_keys(key, secrets_by_slot[n], header, n)
         slot["recovery_locked_keys"] = lock_keys(recovery_keys[n], secrets_by_slot[n], header, n)
+    header["keys_signature"] = b64(signing_key.sign(keys_message(header), KEYS_CONTEXT))
     save_header(vault_dir, header)
     write_list(vault_dir, signing_key, {"counter": 0, "files": {}})
     shares = shamir_mnemonic.generate_mnemonics(1, [(2, 3)], recovery_keys[real])[0]
@@ -618,6 +625,9 @@ def recover(vault_dir, shares, new_password, decoy_password=None):
     header["slots"][n]["locked_keys"] = lock_keys(password_key(new_password, header["argon2"]),
                                                   secret, header, n)
     header["slots"][1 - n]["locked_keys"] = lock_keys(decoy_key, decoy_secret, header, 1 - n)
+    # The locked keys are signed too, so sign the header again with the signing key this
+    # recovery just unlocked. Both slots hold the same signing seed.
+    header["keys_signature"] = b64(signing_private_key(secret).sign(keys_message(header), KEYS_CONTEXT))
     save_header(vault_dir, header)
 
 
