@@ -76,7 +76,7 @@ from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 import shamir_mnemonic
 from shamir_mnemonic.wordlist import WORDLIST
 
-FORMAT = 6
+FORMAT = 7
 # 404 to 762 ms for one unlock on Marc's Mac, still under a second.
 DEFAULT_ARGON2 = {"memory_mib": 256, "passes": 3, "lanes": 1}
 # vault.json is checked against these before any hashing, so an edited file can't make unlock hang.
@@ -88,8 +88,8 @@ MIN_SIZE = 1024  # files are padded to 1 KB, 2 KB, 4 KB, ... so sizes give littl
 NAME_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
 NAME_MAX = 100  # names are padded to this many bytes before they're locked
 ID_OK = re.compile(r"[0-9a-f]{32}")
-KEYS_CONTEXT = b"vault-v6 keys"
-LIST_CONTEXT = b"vault-v6 file list"
+KEYS_CONTEXT = b"vault-v7 keys"
+LIST_CONTEXT = b"vault-v7 file list"
 SECRET_LEN = 64 + 32 + 32 + 32  # ML-KEM seed, X25519 key, ML-DSA seed, name key
 PASSWORD_WORDS = 8  # 8 words from a 1,024-word list is 80 bits
 MAX_JSON = 10_000_000  # bytes; vault.json and files.list are far smaller
@@ -368,7 +368,7 @@ def check_name(name):
 
 def sub_key(name_key, purpose):
     """Two keys from one: one makes file ids, the other locks names."""
-    return hmac.new(name_key, b"vault-v6 " + purpose, hashlib.sha256).digest()
+    return hmac.new(name_key, b"vault-v7 " + purpose, hashlib.sha256).digest()
 
 
 def file_id(name_key, name):
@@ -472,7 +472,7 @@ def unlock(header, password):
 
 
 def file_label(name):
-    return b"vault-v6|file|" + check_name(name).encode()
+    return b"vault-v7|file|" + check_name(name).encode()
 
 
 def padded_size(n):

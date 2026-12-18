@@ -294,7 +294,8 @@ class VaultTest(unittest.TestCase):
             vault.unlock(vault.load_header(self.dir), PASSWORD)
 
     def test_repeated_keys_in_vault_json_refused(self):
-        raw = (self.dir / "vault.json").read_text().replace('"format": 6,', '"format": 6, "format": 6,')
+        raw = (self.dir / "vault.json").read_text().replace(
+            f'"format": {vault.FORMAT},', f'"format": {vault.FORMAT}, "format": {vault.FORMAT},')
         (self.dir / "vault.json").write_text(raw)
         with self.assertRaises(ValueError):
             vault.load_header(self.dir)
