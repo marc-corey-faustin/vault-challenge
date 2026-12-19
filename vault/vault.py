@@ -1,50 +1,10 @@
-"""Vault: a password lock, two key locks at once, one key per file, recovery, a decoy and signatures.
+"""Vault: password-locked files with a decoy compartment and recovery.
 
-Layers:
-1. Password lock: Argon2id turns the password into a key. That key unlocks a set of private
-   keys, which are stored locked with AES-256-GCM. The command line makes both passwords for
-   you (8 random words each, 80 bits), because a made-up password is the easiest way in.
-2. Two key locks at once: every file is locked to a public key with HPKE using
-   ML-KEM-768 + X25519 (X-Wing), from the pyca cryptography library. Breaking a file means
-   breaking both ML-KEM-768 and X25519.
-3. One key per file: HPKE makes a fresh AES-256-GCM key for every file. The file's name is
-   bound in, so a locked file can't be renamed or swapped for another one.
-   Hidden names: on disk and in the file list a file goes by a random-looking id, made from
-   its name with a key that's locked inside both slots. The name itself is stored locked
-   with that key and padded to 100 bytes, so without a password the names and their lengths
-   don't show.
-4. Recovery: at setup the vault makes a random recovery key and splits it into 3 word lists
-   (SLIP-39, Trezor's shamir-mnemonic library). Any 2 of them reset the real password.
-5. Decoy: the vault has two compartments (slots) that look the same. The real password opens
-   one, the decoy password opens the other. Nothing in the files says which is real. Every
-   add writes both slots with the same name and padded size, in random order, so two
-   copies of the vault from different days don't show which slot is in use. Recovery
-   rewrites both slots too. The decoy file has to be a believable file you give it.
-   One-password vaults: `init --one-password` locks the second slot with a random key that
-   is thrown away, and adds without --decoy fill it with an empty file padded to the same
-   size. On disk that looks the same as a vault with a decoy password, so having the vault
-   doesn't show whether you hold a second password.
-6. Signatures: ML-DSA-65 signs both slots' public keys at setup, and a file list holding
-   every locked file's SHA-256 and a counter after each add. The signing key is locked inside
-   both slots, next to their other keys, so there is no key file to steal and no slot number
-   to type. Adding asks for a password and puts your file in the slot that password opens.
-   Adding refuses public keys that weren't signed, and opening refuses any file that isn't
-   the listed version, so someone who can write to the vault folder but has no password can't
-   swap in their own keys, their own file, or an older copy of a file.
-7. Older copies: this computer remembers the file list's fingerprint after every add (in
-   ~/.vault-state). Adding, opening and listing refuse a vault whose list isn't that one, so an
-   older copy of the whole folder doesn't open here. `trust` accepts the current copy on purpose.
-
-Limits: on a computer that has never seen the vault, an older copy of the whole folder still
-opens. Every vault has exactly two slots, so anyone who knows the vault knows a second slot
-exists; they can't tell from the files whether anyone has its password. Recovery resets the
-password, not the keys: someone holding an old vault.json and the old password can still
-open files. Either password can add files,
-so a person you give the decoy password to can add or replace files in both compartments.
-They can also re-sign a damaged vault.json with the shared signing key, so the real password
-and recovery can stop working. They still can't read the real ones. Anyone with write access
-can delete or corrupt the vault, so keep backups if availability matters.
-Add with the real password: the password you type decides which compartment gets your file.
+Files are encrypted with X-Wing (ML-KEM-768 + X25519) and AES-256-GCM. Argon2id
+turns the password into a key for each slot's private keys. A 2-of-3 SLIP-39
+recovery key resets the real password. A second password opens a decoy
+compartment; both compartments are written and checked together so their
+metadata matches. ML-DSA-65 signs the public keys and the file list.
 
 Usage:
   python vault.py init    VAULT_DIR [--one-password]
@@ -81,25 +41,23 @@ import shamir_mnemonic
 from shamir_mnemonic.wordlist import WORDLIST
 
 FORMAT = 7
-# 404 to 762 ms for one unlock on Marc's Mac, still under a second.
 DEFAULT_ARGON2 = {"memory_mib": 256, "passes": 3, "lanes": 1}
-# vault.json is checked against these before any hashing, so an edited file can't make unlock hang.
 ARGON2_LIMITS = {"memory_mib": (8, 1024), "passes": (1, 4), "lanes": (1, 4)}
 SUITE = hpke.Suite(hpke.KEM.MLKEM768_X25519, hpke.KDF.HKDF_SHA256, hpke.AEAD.AES_256_GCM)
 SLOTS = (0, 1)
-SIG_LEN = 3309  # ML-DSA-65 signature size in bytes
-MIN_SIZE = 1024  # files are padded to 1 KB, 2 KB, 4 KB, ... so sizes give little away
+SIG_LEN = 3309
+MIN_SIZE = 1024
 NAME_OK = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}")
-NAME_MAX = 100  # names are padded to this many bytes before they're locked
+NAME_MAX = 100
 ID_OK = re.compile(r"[0-9a-f]{32}")
 KEYS_CONTEXT = b"vault-v7 keys"
 LIST_CONTEXT = b"vault-v7 file list"
-SECRET_LEN = 64 + 32 + 32 + 32  # ML-KEM seed, X25519 key, ML-DSA seed, name key
-PASSWORD_WORDS = 8  # 8 words from a 1,024-word list is 80 bits
-MAX_JSON = 10_000_000  # bytes; vault.json and files.list are far smaller
-MAX_DEPTH = 200  # nested arrays/objects; Python 3.15's JSON decoder no longer raises on these
-MAX_FILE = 2 ** 30  # largest file the vault takes, 1 GiB
-MAX_LOCKED = MAX_FILE + 8 + 1120 + 16  # padded file + length + X-Wing ciphertext + GCM tag
+SECRET_LEN = 64 + 32 + 32 + 32
+PASSWORD_WORDS = 8
+MAX_JSON = 10_000_000
+MAX_DEPTH = 200
+MAX_FILE = 2 ** 30
+MAX_LOCKED = MAX_FILE + 8 + 1120 + 16
 
 
 def b64(data):
@@ -157,12 +115,10 @@ def parse_json(raw):
 
 
 def open_folder(vault_dir, *parts, follow_top=True):
-    """Open a folder inside the vault without following symlinks on the way.
+    """Open a folder handle for reads and writes.
 
-    Returns a folder handle; reads and writes go through it, so swapping a folder for a
-    symlink halfway through can't send a write outside the vault. Vault operations pass
-    follow_top=False so the vault folder itself can't be a symlink and `..` is resolved
-    lexically before opening, not after following a symlink.
+    Vault calls pass follow_top=False to reject a symlinked vault path and resolve
+    `..` lexically before opening it.
     """
     flags = os.O_RDONLY | os.O_DIRECTORY | (0 if follow_top else os.O_NOFOLLOW)
     try:
@@ -211,12 +167,7 @@ def read_file(vault_dir, *parts, limit, follow_top=True):
 
 
 def write_files(vault_dir, items, follow_top=True):
-    """Write each (path parts, data) to a new temp file in its folder, then rename them all.
-
-    Every file is fully written before any rename, so an interruption can't leave a
-    half-written file. A symlink planted at a target gets replaced, never followed, so nothing
-    outside the vault can be overwritten.
-    """
+    """Write files via temp files and atomic renames; symlinks at the target are replaced."""
     staged = []
     try:
         for parts, data in items:
@@ -252,10 +203,7 @@ def write_file(vault_dir, *parts, data):
 
 
 def make_password():
-    """A random password: 8 words from the recovery library's 1,024-word list, 80 bits.
-
-    The command line always uses this instead of asking you to make one up.
-    """
+    """Return 8 random words from the 1,024-word SLIP-39 list (80 bits)."""
     return "-".join(secrets.choice(WORDLIST) for _ in range(PASSWORD_WORDS))
 
 
@@ -288,11 +236,7 @@ def keys_label(header, n):
 
 
 def keys_message(header):
-    """What the keys signature covers: the settings, both slots' public keys and their locked keys.
-
-    The locked keys are covered too, so nobody can swap a slot's password lock or recovery lock
-    into the other slot, or break recovery, without the signing key.
-    """
+    """The signed header fields, including both slots' public and locked keys."""
     return json.dumps({"format": header["format"], "argon2": header["argon2"],
                        "sign_public": header["sign_public"],
                        "slots": [{"mlkem_public": s["mlkem_public"],
@@ -304,11 +248,7 @@ def keys_message(header):
 
 
 def check_keys(header):
-    """Refuse a vault.json whose public keys weren't signed at setup. Returns the signing public key.
-
-    Without this, someone who can edit vault.json could swap in their own public keys and read
-    every file added afterwards.
-    """
+    """Verify the signed public keys in vault.json and return the list-signing public key."""
     if not (isinstance(header, dict) and isinstance(header.get("slots"), list)
             and len(header["slots"]) == len(SLOTS) and isinstance(header.get("argon2"), dict)
             and all(isinstance(header.get(k), str) for k in ("sign_public", "keys_signature"))
@@ -360,11 +300,7 @@ def load_header(vault_dir):
 
 
 def read_list(vault_dir, public):
-    """The signed file list: a counter and, for each file id, the SHA-256 of both slots' files
-    and the file's locked name. Checking it needs no password.
-
-    Returns (list, its fingerprint).
-    """
+    """Verify and parse the signed file list; return (list, fingerprint)."""
     blob = read_file(vault_dir, "files.list", limit=SIG_LEN + MAX_JSON, follow_top=False)
     try:
         public.verify(blob[:SIG_LEN], blob[SIG_LEN:], LIST_CONTEXT)
@@ -430,12 +366,7 @@ def unlock_name(name_key, fid, locked):
 
 
 def init(vault_dir, password, decoy_password=None, settings=DEFAULT_ARGON2):
-    """Make a vault. Returns (real slot number, 3 recovery shares).
-
-    The signing key and the name key are locked inside both slots, next to their other keys.
-    With no decoy password, the second slot is locked with a random key that is thrown away.
-    Its locked keys are the same size as any other, so the vault looks the same either way.
-    """
+    """Create a vault. Returns (real slot number, 3 recovery shares)."""
     if password == decoy_password:
         raise ValueError("the real and decoy passwords must be different")
     vault_dir = Path(os.path.abspath(vault_dir))
@@ -445,7 +376,7 @@ def init(vault_dir, password, decoy_password=None, settings=DEFAULT_ARGON2):
     top = open_folder(vault_dir, follow_top=False)
     try:
         try:
-            os.mkdir("files", 0o700, dir_fd=top)  # refuses an existing folder or planted symlink
+            os.mkdir("files", 0o700, dir_fd=top)
         except FileExistsError:
             raise ValueError(f"{vault_dir} already has a vault") from None
         files = os.open("files", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=top)
@@ -457,7 +388,7 @@ def init(vault_dir, password, decoy_password=None, settings=DEFAULT_ARGON2):
     finally:
         os.close(top)
     signing_key = mldsa.MLDSA65PrivateKey.generate()
-    seed = signing_key.private_bytes_raw() + os.urandom(32)  # signing seed, then the name key
+    seed = signing_key.private_bytes_raw() + os.urandom(32)
     header = {"format": FORMAT, "argon2": dict(settings, salt=b64(os.urandom(16))),
               "sign_public": b64(signing_key.public_key().public_bytes_raw()), "slots": []}
     check_settings(header["argon2"])
@@ -471,7 +402,7 @@ def init(vault_dir, password, decoy_password=None, settings=DEFAULT_ARGON2):
         })
         secrets_by_slot.append(mlkem_key.private_bytes_raw() + x_key.private_bytes_raw() + seed)
     real = secrets.randbelow(2)
-    recovery_keys = [os.urandom(32), os.urandom(32)]  # the decoy's is thrown away
+    recovery_keys = [os.urandom(32), os.urandom(32)]
     for n in SLOTS:
         pw = password if n == real else decoy_password
         slot = header["slots"][n]
@@ -546,17 +477,10 @@ def add(vault_dir, data, name, password, decoy_data=None, last_list=None):
 
 
 def add_unlocked(vault_dir, slot, signer, name_key, data, name, decoy_data=None, last_list=None):
-    """Lock `data` into `slot` and `decoy_data` into the other slot, signing with `signer`.
+    """Encrypt and list a file in both slots, then sign the updated list.
 
-    `slot`, `signer` and `name_key` come from unlock(). The decoy has to be a believable file of
-    your own: random bytes would give it away the moment someone opens it. With no decoy (a
-    one-password vault) the other slot gets an empty file padded to the same size. Both go
-    under the same file id with the same padded size, are written in random order, and both
-    are recorded in the signed file list.
-
-    `last_list` is the fingerprint this computer saw last (the command line keeps it in
-    ~/.vault-state). If given, an older file list put back into the vault is refused instead
-    of being signed again. Returns the new fingerprint.
+    `slot`, `signer` and `name_key` come from unlock(). The two ciphertexts have the same
+    padded size and are written in random order. `last_list` refuses an older list.
     """
     name = check_name(name)
     if slot not in SLOTS:
@@ -640,14 +564,10 @@ def list_files(vault_dir, password, last_list=None):
 
 
 def recover(vault_dir, shares, new_password, decoy_password=None):
-    """Use 2 of the 3 shares to set a new real password.
+    """Use two recovery shares to set a new real password.
 
-    Asks for the decoy password too, because both slots' locked keys are rewritten: changing
-    only the real one would show which slot is real to anyone with copies from before and after.
-    If the decoy password isn't supplied, the other slot is locked again with a new random key
-    that is thrown away. For a one-password vault that is the only option; for a two-password
-    vault it means the old decoy password stops working. Fewer than 2 shares raise MnemonicError.
-    Shares from another vault raise ValueError.
+    Without the decoy password, the other slot is re-locked with a random key and the old
+    decoy password stops working. Fewer than two shares raise MnemonicError.
     """
     if new_password == decoy_password:
         raise ValueError("the new password can't be the decoy password")
@@ -666,8 +586,6 @@ def recover(vault_dir, shares, new_password, decoy_password=None):
     header["slots"][n]["locked_keys"] = lock_keys(password_key(new_password, header["argon2"]),
                                                   secret, header, n)
     header["slots"][1 - n]["locked_keys"] = lock_keys(decoy_key, decoy_secret, header, 1 - n)
-    # The locked keys are signed too, so sign the header again with the signing key this
-    # recovery just unlocked. Both slots hold the same signing seed.
     header["keys_signature"] = b64(signing_private_key(secret).sign(keys_message(header), KEYS_CONTEXT))
     save_header(vault_dir, header)
 
@@ -735,7 +653,6 @@ def last_seen(header):
     try:
         os.lstat(path)
     except FileNotFoundError:
-        # No state file yet is normal, unless the state folder itself is a broken link.
         if os.path.lexists(path.parent) and not path.parent.exists():
             raise ValueError("the state folder is a broken link") from None
         return None

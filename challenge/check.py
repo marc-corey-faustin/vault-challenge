@@ -1,20 +1,12 @@
 """Check challenge answers against the fingerprints published in the README.
 
-Level 1: python check.py flag "FLAG{...}"
-  Says whether a claimed flag matches the published fingerprint.
-Level 2: python check.py guesses ANSWERS_FILE GUESSES_FILE
-  GUESSES_FILE has one line per vault: "vault-01 0". Counts right guesses, and gives the
-  chance of doing at least that well by guessing. All 20 must be right to count as a leak
-  (1 in 1,048,576 by chance). Only the answers file's owner can run this.
-Level 3: python check.py forge LEVEL3_DIR
-  Checks vault.json is the published original, then runs the same checks the vault runs
-  before it opens a file: the file list's signature, and both compartments' copies of every
-  listed file against that list (file names are hidden, so every file is checked). No password is needed for
-  those checks. The published balance file must be present with different copies; an empty
-  or unrelated older list doesn't count.
+Usage:
+  python check.py flag "FLAG{...}"
+  python check.py guesses ANSWERS_FILE GUESSES_FILE
+  python check.py forge LEVEL3_DIR
 
-The fingerprints are fixed below, so the checker can't be pointed at a vault or flag of
-someone's own making.
+Level 2 requires all 20 compartments and the published answers file. Level 3
+requires the published balance file to be present with different copies.
 """
 import hashlib
 import os
@@ -25,13 +17,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vault"))
 import vault  # noqa: E402
 
-LEAK_AT = 20  # all vaults; the README also limits each challenger to one guess file
+LEAK_AT = 20
 PUBLISHED_FLAG = "b0e517103f3eac205f2c1c7f95ab21f1e050cc257b2f54b1b035c0c936564a15"
 PUBLISHED_ANSWERS = "ea03612dc464e39cc9e06ba6d097249bde4f135109ff909022bebe3de9b15039"
 PUBLISHED_VAULT_JSON = "5f9e4eddac9218d9563f37858f755d63d42374c4989afacfd9a4b815390b4634"
 PUBLISHED_LIST = "08c26a6078c24b37d9237cbe0374748504322b92762b96e87fd5b397be0750b2"
 PUBLISHED_BALANCE_ID = "4e31fe5c83dc5593c287dcdc913bee7e"
-# These come from the published level 3 list; update them if the challenge is regenerated.
 PUBLISHED_BALANCE_COPIES = (
     "2703cfa92e7ec8f572bbb66bd9d0f511deda1ffdbb46bcff18abca66b95a39ce",
     "b2e46afb10e00262925cbed3745fe0f28df7814ab218a55a6d7d7eed6c92db39",

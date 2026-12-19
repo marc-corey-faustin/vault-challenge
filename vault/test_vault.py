@@ -12,7 +12,7 @@ from shamir_mnemonic import MnemonicError
 
 import vault
 
-FAST = {"memory_mib": 8, "passes": 1, "lanes": 1}  # light setting so the tests run fast
+FAST = {"memory_mib": 8, "passes": 1, "lanes": 1}
 PASSWORD = "correct horse battery staple"
 DECOY = "decoy password"
 
@@ -115,7 +115,6 @@ class VaultTest(unittest.TestCase):
             vault.open_file(self.dir, "a.txt", PASSWORD)
 
     def test_swapped_slot_keys_refused_before_adding(self):
-        # The attacker swaps in their own public keys, hoping the next add locks files to them.
         other = Path(tempfile.mkdtemp())
         try:
             vault.init(other, "attacker", "attacker decoy", FAST)
@@ -140,7 +139,6 @@ class VaultTest(unittest.TestCase):
             shutil.rmtree(other)
 
     def test_swapped_signing_public_key_fails(self):
-        # Swapping in an attacker's signing public key breaks the vault's unlock.
         other = Path(tempfile.mkdtemp())
         try:
             vault.init(other, "o", "od", FAST)
@@ -160,7 +158,6 @@ class VaultTest(unittest.TestCase):
             vault.open_file(self.dir, "a.txt", PASSWORD)
 
     def test_swapped_public_key_fails(self):
-        # An attacker who swaps in their own public key can't get the vault to unlock with it.
         other = Path(tempfile.mkdtemp())
         try:
             vault.init(other, "attacker", "attacker decoy", FAST)
@@ -174,8 +171,6 @@ class VaultTest(unittest.TestCase):
             shutil.rmtree(other)
 
     def test_swapped_or_edited_locked_keys_refused(self):
-        # Locked keys are signed, so moving or editing one without the signing key is refused,
-        # even though the file contents still decrypt. Recovery can't be broken this way either.
         for field in ("locked_keys", "recovery_locked_keys"):
             original = vault.load_header(self.dir)
             swapped = vault.load_header(self.dir)
@@ -452,7 +447,6 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(vault.parse_json(b'{"x": 1.5}')["x"], 1.5)
 
     def test_tampered_copy_in_either_slot_blocks_both_passwords(self):
-        # Opening checks both slots, so a tampered copy can't be used to learn which is real.
         for slot in vault.SLOTS:
             self.add(b"real", f"f{slot}.txt", decoy=b"fake")
             path = self.locked(slot, f"f{slot}.txt")
@@ -485,7 +479,6 @@ class VaultTest(unittest.TestCase):
             vault.list_files(self.dir, PASSWORD)
 
     def test_names_differing_only_in_case_are_separate_files(self):
-        # Files go by their ids on disk now, so names can't clash on disks that ignore case.
         self.add(b"x", "report.pdf")
         self.add(b"y", "Report.pdf")
         self.assertEqual(vault.open_file(self.dir, "report.pdf", PASSWORD), b"x")
@@ -502,8 +495,8 @@ class VaultTest(unittest.TestCase):
             for piece in (name, name.split(".")[0]):
                 self.assertNotIn(piece.encode(), on_disk)
         entries = vault.read_list(self.dir, vault.check_keys(vault.load_header(self.dir)))[0]["files"]
-        self.assertEqual(len({len(e["name"]) for e in entries.values()}), 1)  # lengths don't show either
-        self.assertEqual(vault.list_files(self.dir, DECOY), sorted(names))  # both passwords see the names
+        self.assertEqual(len({len(e["name"]) for e in entries.values()}), 1)
+        self.assertEqual(vault.list_files(self.dir, DECOY), sorted(names))
 
     def test_locked_name_moved_to_another_id_fails(self):
         name_key = vault.unlock(vault.load_header(self.dir), PASSWORD)[3]
@@ -568,7 +561,7 @@ class VaultTest(unittest.TestCase):
             words = password.split("-")
             self.assertEqual(len(words), 8)
             self.assertTrue(all(w in vault.WORDLIST for w in words))
-        self.assertEqual(len(vault.WORDLIST), 1024)  # 8 words of 10 bits each is 80 bits
+        self.assertEqual(len(vault.WORDLIST), 1024)
 
     def test_wrong_password_cannot_add(self):
         with self.assertRaises(ValueError):
@@ -578,8 +571,6 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(vault.list_files(self.dir, PASSWORD), [])
 
     def test_the_password_decides_which_slot_gets_the_file(self):
-        # Adding with the decoy password puts the files the other way round. That's why
-        # the command line asks for the real password.
         vault.add(self.dir, b"typed first", "a.txt", DECOY, b"typed after")
         self.assertEqual(vault.open_file(self.dir, "a.txt", DECOY), b"typed first")
         self.assertEqual(vault.open_file(self.dir, "a.txt", PASSWORD), b"typed after")
@@ -590,7 +581,6 @@ class VaultTest(unittest.TestCase):
         for password in (PASSWORD, DECOY):
             signer = vault.unlock(header, password)[2]
             self.assertEqual(signer.public_key().public_bytes_raw(), public)
-        # Nothing but the vault's own files was made: no key file, no slot number to keep.
         self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["files", "files.list", "vault.json"])
 
     def test_older_copy_of_the_whole_vault_refused(self):
@@ -601,7 +591,7 @@ class VaultTest(unittest.TestCase):
             newest = self.add(b"balance=5", "balance.txt", decoy=b"balance=7")
             self.assertEqual(vault.open_file(self.dir, "balance.txt", PASSWORD, last_list=newest), b"balance=5")
             shutil.rmtree(self.dir)
-            shutil.copytree(old, self.dir)  # someone puts the whole older folder back
+            shutil.copytree(old, self.dir)
             for password in (PASSWORD, DECOY):
                 with self.assertRaises(ValueError):
                     vault.open_file(self.dir, "balance.txt", password, last_list=newest)
@@ -609,7 +599,6 @@ class VaultTest(unittest.TestCase):
                     vault.list_files(self.dir, password, last_list=newest)
             with self.assertRaises(ValueError):
                 vault.add(self.dir, b"x", "x.txt", PASSWORD, b"y", newest)
-            # A computer that has never seen the vault has nothing to compare with.
             self.assertEqual(vault.open_file(self.dir, "balance.txt", PASSWORD), b"balance=1000")
         finally:
             shutil.rmtree(old.parent)
@@ -670,7 +659,7 @@ class CommandLineTest(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.vault = str(self.tmp / "v")
-        self.typed = []  # what the test "types" at each password prompt, in order
+        self.typed = []
         self.old = (vault.init, vault.getpass.getpass, os.environ.get("VAULT_STATE_DIR"), sys.argv)
         real_init = vault.init
         vault.init = lambda folder, password, decoy=None: real_init(folder, password, decoy, FAST)
@@ -701,7 +690,7 @@ class CommandLineTest(unittest.TestCase):
         return out.buffer.getvalue().decode(), stopped
 
     def make_vault(self):
-        printed, stopped = self.run_cli("init", self.vault)  # no prompt: you can't type a password
+        printed, stopped = self.run_cli("init", self.vault)
         self.assertIsNone(stopped)
         real = printed.split("Real password:")[1].split()[0]
         decoy = printed.split("Decoy password:")[1].split()[0]
@@ -761,7 +750,7 @@ class CommandLineTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             _, stopped = self.run_cli("add", self.vault, self.put("a.txt", "x"), "--decoy",
                                       self.put("b.txt", "y"), "--slot", "0")
-        self.assertEqual(stopped, 2)  # argparse refuses an option it doesn't know
+        self.assertEqual(stopped, 2)
 
     def test_older_copy_refused_until_trusted(self):
         _, real, decoy = self.make_vault()

@@ -1,9 +1,4 @@
-"""Seeded fuzz and random-sequence tests. Fixed seeds, so every run is the same.
-
-- A changed vault.json header is never accepted (locked fields are signed).
-- Single bit flips in the locked fields are never accepted.
-- Random add, recover and open sequences always give back the right bytes.
-"""
+"""Seeded fuzz tests for header mutations and random add/recover/open sequences."""
 import json
 import random
 import shutil

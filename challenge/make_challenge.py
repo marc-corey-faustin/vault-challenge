@@ -1,19 +1,4 @@
-"""Make the break-it challenge files.
-
-Level 1, read the flag: one vault holding a flag file. Its real and decoy passwords are
-random 8-word passwords (80 bits each) that are thrown away, so nobody knows them, including me.
-The flag's SHA-256 fingerprint is printed, so a winner can prove they read it.
-
-Level 2, spot the real compartment: 20 vaults, each copied twice (before/ and after/) with
-5 files added in between, like an attacker who copies a vault a week apart. The answers
-(which compartment is real in each vault) go to ANSWERS_FILE, which must stay private.
-A fingerprint of the answers is printed, so anyone can check later that they weren't changed.
-
-Level 3, forge a file: one vault holding balance.txt, which says balance=1000. Its passwords
-are thrown away, like level 1. The signing key is locked inside the vault, so without a
-password nobody can sign a new file list. Change any file in level3/ except vault.json so
-that the vault, with its original vault.json, accepts a file list other than the original.
-The vault.json and file list fingerprints are printed, so nobody can win by swapping vault.json.
+"""Generate the challenge files and the private Level 2 answers file.
 
 Usage: python make_challenge.py OUT_DIR ANSWERS_FILE
 """
@@ -54,7 +39,7 @@ def level2(out, settings):
         work = Path(out) / "work" / name
         password = vault.make_password()
         real, _ = vault.init(work, password, vault.make_password(), settings)
-        _, _, signer, name_key = vault.unlock(vault.load_header(work), password)  # unlock once, add 8 times
+        _, _, signer, name_key = vault.unlock(vault.load_header(work), password)
         for j in range(3):
             size = random.randint(200, 5000)
             vault.add_unlocked(work, real, signer, name_key, os.urandom(size), f"old-{j}.csv", os.urandom(size))

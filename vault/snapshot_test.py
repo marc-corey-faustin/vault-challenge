@@ -1,15 +1,4 @@
-"""Snapshot test: can two copies of a vault, taken on different days, give away the real slot?
-
-An attacker copies the vault folder twice, say a week apart, while new P&L files are added.
-They don't know either password. They guess which slot is real with two simple rules:
-- Changes: the slot with more new or changed files is real.
-- Newest: the slot holding the most recently written file is real.
-Ties are a coin flip. A guess right about 50% of the time means the snapshots give nothing away.
-
-Two setups are compared:
-- Real slot only: files are written to the real slot and nothing to the decoy.
-- Vault as built: every add writes both slots, same name and size, in random order.
-"""
+"""Check whether two snapshots reveal the real slot via file changes or mtimes."""
 import math
 import os
 import random
@@ -20,7 +9,7 @@ from pathlib import Path
 
 import vault
 
-FAST = {"memory_mib": 8, "passes": 1, "lanes": 1}  # the password lock isn't what's tested here
+FAST = {"memory_mib": 8, "passes": 1, "lanes": 1}
 TRIALS = int(sys.argv[1]) if len(sys.argv) > 1 else 2000
 FILES_BEFORE, FILES_BETWEEN = 3, 5
 
@@ -53,7 +42,7 @@ def trial(add_file):
     tmp = tempfile.mkdtemp()
     try:
         real, _ = vault.init(tmp, "real password", "decoy password", FAST)
-        keys = vault.unlock(vault.load_header(tmp), "real password")[2:]  # signing key, name key
+        keys = vault.unlock(vault.load_header(tmp), "real password")[2:]
         for i in range(FILES_BEFORE):
             add_file(tmp, os.urandom(random.randint(200, 5000)), f"old-{i}.csv", real, keys)
         before = snapshot(tmp)

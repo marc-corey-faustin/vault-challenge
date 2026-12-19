@@ -1,12 +1,10 @@
-"""Record one Level 2 attempt per challenger and print only leak / not a leak.
+"""Record one Level 2 attempt per challenger and print only the verdict.
 
 Usage:
   python challenge/submit.py CHALLENGER_ID GUESSES_FILE ANSWERS_FILE [LEDGER_FILE]
 
-The organizer runs this with the private answers file. It refuses a second attempt
-from the same challenger ID and never prints the score, so repeat attempts cannot
-be used as a right-count oracle. Challenger identity is self-asserted; the
-organizer must verify it out of band.
+The organizer runs this with the private answers file. Identity is self-asserted
+and must be verified out of band.
 """
 import fcntl
 import hashlib

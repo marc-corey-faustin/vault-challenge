@@ -188,8 +188,8 @@ class ChallengeTest(unittest.TestCase):
     def test_level3_forged_file_is_refused(self):
         level3 = self.tmp / "out" / "level3"
         header = vault.load_header(level3)
-        (fid,) = vault.read_list(level3, vault.check_keys(header))[0]["files"]  # the one file there
-        for n in vault.SLOTS:  # nobody knows which slot is real, so try both
+        (fid,) = vault.read_list(level3, vault.check_keys(header))[0]["files"]
+        for n in vault.SLOTS:
             path = level3 / "files" / str(n) / f"{fid}.locked"
             original = path.read_bytes()
             try:
@@ -212,7 +212,6 @@ class ChallengeTest(unittest.TestCase):
             (level3 / "files.list").write_bytes(original)
 
     def test_a_real_forgery_counts_as_broken(self):
-        # Only someone holding a password can sign a new list. The checker has to notice when one did.
         mine = self.tmp / "mine"
         vault.init(mine, "known password", "known decoy", FAST)
         list_hash = vault.add(mine, b"balance=1000", "balance.txt", "known password", b"balance=4242")
@@ -261,7 +260,6 @@ class ChallengeTest(unittest.TestCase):
         self.assertFalse(check.check_flag("FLAG{not-the-flag}", self.flag_hash))
 
     def test_own_vault_with_its_own_hash_does_not_count_by_default(self):
-        # Before: anyone could pass their own vault and its hash and get "broken".
         self.assertIn("doesn't count", check.check_forge(self.tmp / "out" / "level3"))
 
     def test_level3_symlinked_vault_json_does_not_count(self):
