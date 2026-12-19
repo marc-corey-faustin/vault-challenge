@@ -95,10 +95,38 @@ class ChallengeTest(unittest.TestCase):
         vault.init(mine, "known password", "known decoy", FAST)
         list_hash = vault.add(mine, b"balance=1000", "balance.txt", "known password", b"balance=4242")
         vault_hash = hashlib.sha256((mine / "vault.json").read_bytes()).hexdigest()
-        self.assertIn("Not broken", check.check_forge(mine, vault_hash, list_hash))
+        header = vault.load_header(mine)
+        original = vault.read_list(mine, vault.check_keys(header))[0]
+        (fid, balance), = original["files"].items()
+        self.assertIn("Not broken", check.check_forge(mine, vault_hash, list_hash, fid, balance["copies"]))
         vault.add(mine, b"balance=999999", "balance.txt", "known password", b"balance=4242")
-        self.assertEqual(check.check_forge(mine, vault_hash, list_hash),
+        self.assertEqual(check.check_forge(mine, vault_hash, list_hash, fid, balance["copies"]),
                          "The vault accepted a file list that is not the original. Level 3 is broken.")
+
+    def test_empty_file_list_is_not_a_forgery(self):
+        mine = self.tmp / "empty-replay"
+        vault.init(mine, "known password", "known decoy", FAST)
+        empty_list = (mine / "files.list").read_bytes()
+        list_hash = vault.add(mine, b"balance=1000", "balance.txt", "known password", b"balance=4242")
+        vault_hash = hashlib.sha256((mine / "vault.json").read_bytes()).hexdigest()
+        header = vault.load_header(mine)
+        file_list = vault.read_list(mine, vault.check_keys(header))[0]
+        (fid, balance), = file_list["files"].items()
+        (mine / "files.list").write_bytes(empty_list)
+        verdict = check.check_forge(mine, vault_hash, list_hash, fid, balance["copies"])
+        self.assertIn("balance file is missing", verdict)
+
+    def test_non_balance_change_is_not_a_forgery(self):
+        mine = self.tmp / "other-change"
+        vault.init(mine, "known password", "known decoy", FAST)
+        list_hash = vault.add(mine, b"balance=1000", "balance.txt", "known password", b"balance=4242")
+        vault_hash = hashlib.sha256((mine / "vault.json").read_bytes()).hexdigest()
+        header = vault.load_header(mine)
+        file_list = vault.read_list(mine, vault.check_keys(header))[0]
+        (fid, balance), = file_list["files"].items()
+        vault.add(mine, b"other", "other.txt", "known password", b"decoy")
+        verdict = check.check_forge(mine, vault_hash, list_hash, fid, balance["copies"])
+        self.assertIn("balance file is unchanged", verdict)
 
     def test_level3_swapped_vault_json_does_not_count(self):
         self.assertEqual(check.check_forge(self.tmp / "out" / "level3", "0" * 64, self.list_hash),

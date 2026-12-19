@@ -9,8 +9,9 @@ Level 2: python check.py guesses ANSWERS_FILE GUESSES_FILE
 Level 3: python check.py forge LEVEL3_DIR
   Checks vault.json is the published original, then runs the same checks the vault runs
   before it opens a file: the file list's signature, and both compartments' copies of every
-  listed file against that list (file names are hidden, so every file is checked). No password is needed for those checks. If they all pass and the file
-  list isn't the published original, a forged list got through.
+  listed file against that list (file names are hidden, so every file is checked). No password is needed for
+  those checks. The published balance file must be present with different copies; an empty
+  or unrelated older list doesn't count.
 
 The fingerprints are fixed below, so the checker can't be pointed at a vault or flag of
 someone's own making.
@@ -27,6 +28,12 @@ LEAK_AT = 20  # all vaults; the README also limits each challenger to one guess 
 PUBLISHED_FLAG = "b0e517103f3eac205f2c1c7f95ab21f1e050cc257b2f54b1b035c0c936564a15"
 PUBLISHED_VAULT_JSON = "5f9e4eddac9218d9563f37858f755d63d42374c4989afacfd9a4b815390b4634"
 PUBLISHED_LIST = "08c26a6078c24b37d9237cbe0374748504322b92762b96e87fd5b397be0750b2"
+PUBLISHED_BALANCE_ID = "4e31fe5c83dc5593c287dcdc913bee7e"
+# These come from the published level 3 list; update them if the challenge is regenerated.
+PUBLISHED_BALANCE_COPIES = (
+    "2703cfa92e7ec8f572bbb66bd9d0f511deda1ffdbb46bcff18abca66b95a39ce",
+    "b2e46afb10e00262925cbed3745fe0f28df7814ab218a55a6d7d7eed6c92db39",
+)
 
 
 def read_pairs(text):
@@ -64,10 +71,13 @@ def check_flag(flag, flag_hash=PUBLISHED_FLAG):
     return hashlib.sha256(flag.encode()).hexdigest() == flag_hash
 
 
-def check_forge(level3_dir, vault_json_hash=PUBLISHED_VAULT_JSON, list_hash=PUBLISHED_LIST):
+def check_forge(level3_dir, vault_json_hash=PUBLISHED_VAULT_JSON, list_hash=PUBLISHED_LIST,
+                balance_id=PUBLISHED_BALANCE_ID, balance_copies=PUBLISHED_BALANCE_COPIES):
     """Returns a one-line verdict for level 3.
 
     vault.json is read once: the same bytes are fingerprinted and then used for the checks.
+    The balance file must be present and changed; an empty or unrelated older list doesn't
+    count as a forgery.
     """
     path = Path(level3_dir) / "vault.json"
     if path.is_symlink() or not path.is_file():
@@ -84,6 +94,11 @@ def check_forge(level3_dir, vault_json_hash=PUBLISHED_VAULT_JSON, list_hash=PUBL
         return f"Refused: {e}. Not broken."
     if fingerprint == list_hash:
         return "The file list is the original. Not broken."
+    balance = file_list["files"].get(balance_id)
+    if balance is None:
+        return "Refused: the balance file is missing from the file list. Not broken."
+    if tuple(balance["copies"]) == tuple(balance_copies):
+        return "The balance file is unchanged. Not broken."
     return "The vault accepted a file list that is not the original. Level 3 is broken."
 
 

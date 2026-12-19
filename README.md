@@ -30,7 +30,7 @@ Answers SHA-256 (so you can check later that I didn't change them): `ea03612dc46
 
 ## Level 3: forge a file
 
-`levels/level3/` is a vault holding `balance.txt`, which says `balance=1000`. Its passwords were thrown away, like level 1. The vault's file list is signed with ML-DSA-65 and pins the exact `balance.txt`. The signing key is locked inside the vault, so nobody without a password can sign a new list. Change the files in `levels/level3/` (anything but `vault.json`) so the vault accepts a file list other than the original. The checker runs the same checks the vault runs before it opens a file, and those need no password.
+`levels/level3/` is a vault holding `balance.txt`, which says `balance=1000`. Its passwords were thrown away, like level 1. The vault's file list is signed with ML-DSA-65 and pins the exact `balance.txt`. The signing key is locked inside the vault, so nobody without a password can sign a new list. Change the files in `levels/level3/` (anything but `vault.json`) so the vault accepts a file list other than the original and the `balance.txt` entry has different copies. The checker runs the same checks the vault runs before it opens a file, and those need no password. It also requires the published balance file to be present and changed; an empty or unrelated older list doesn't count.
 
 vault.json SHA-256: `5f9e4eddac9218d9563f37858f755d63d42374c4989afacfd9a4b815390b4634`
 
