@@ -306,6 +306,23 @@ class VaultTest(unittest.TestCase):
             shutil.rmtree(target)
             shutil.rmtree(link_parent)
 
+    def test_vault_folder_dotdot_cannot_escape_through_a_symlink(self):
+        outside = Path(tempfile.mkdtemp())
+        link_parent = Path(tempfile.mkdtemp())
+        try:
+            vault.init(outside, "a", "b", FAST)
+            child = outside / "child"
+            child.mkdir()
+            link = link_parent / "link"
+            link.symlink_to(child, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                vault.load_header(link / "..")
+            with self.assertRaises(ValueError):
+                vault.load_header(str(link) + "/../")
+        finally:
+            shutil.rmtree(outside)
+            shutil.rmtree(link_parent)
+
     def test_output_can_use_symlinked_folder(self):
         target = Path(tempfile.mkdtemp())
         link_parent = Path(tempfile.mkdtemp())

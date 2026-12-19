@@ -161,11 +161,12 @@ def open_folder(vault_dir, *parts, follow_top=True):
 
     Returns a folder handle; reads and writes go through it, so swapping a folder for a
     symlink halfway through can't send a write outside the vault. Vault operations pass
-    follow_top=False so the vault folder itself can't be a symlink either.
+    follow_top=False so the vault folder itself can't be a symlink and `..` is resolved
+    lexically before opening, not after following a symlink.
     """
     flags = os.O_RDONLY | os.O_DIRECTORY | (0 if follow_top else os.O_NOFOLLOW)
     try:
-        fd = os.open(Path(vault_dir), flags)
+        fd = os.open(Path(vault_dir) if follow_top else os.path.abspath(vault_dir), flags)
     except OSError:
         raise ValueError(f"{vault_dir} isn't a vault folder") from None
     try:
@@ -437,7 +438,7 @@ def init(vault_dir, password, decoy_password=None, settings=DEFAULT_ARGON2):
     """
     if password == decoy_password:
         raise ValueError("the real and decoy passwords must be different")
-    vault_dir = Path(vault_dir)
+    vault_dir = Path(os.path.abspath(vault_dir))
     if vault_dir.is_symlink():
         raise ValueError(f"{vault_dir} is a symlink, not a vault folder")
     vault_dir.mkdir(parents=True, exist_ok=True)
