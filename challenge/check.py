@@ -17,6 +17,7 @@ The fingerprints are fixed below, so the checker can't be pointed at a vault or 
 someone's own making.
 """
 import hashlib
+import os
 import sys
 from math import comb
 from pathlib import Path
@@ -80,7 +81,7 @@ def check_forge(level3_dir, vault_json_hash=PUBLISHED_VAULT_JSON, list_hash=PUBL
     The balance file must be present and changed; an empty or unrelated older list doesn't
     count as a forgery.
     """
-    path = Path(level3_dir) / "vault.json"
+    path = Path(os.path.abspath(level3_dir)) / "vault.json"
     if path.is_symlink() or not path.is_file():
         return "vault.json isn't a regular file, so this doesn't count."
     raw = path.read_bytes()
