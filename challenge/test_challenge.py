@@ -65,6 +65,95 @@ class ChallengeTest(unittest.TestCase):
     def test_answers_file_is_private(self):
         self.assertEqual(stat.S_IMODE(self.answers_file.stat().st_mode), 0o600)
 
+    def test_answers_file_inside_challenge_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "public"
+            with self.assertRaises(ValueError):
+                make_challenge.make(out, out / "answers.txt", FAST)
+            self.assertFalse(out.exists())
+
+    def test_answers_file_cannot_be_the_challenge_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "public"
+            with self.assertRaises(ValueError):
+                make_challenge.make(out, out, FAST)
+            self.assertFalse(out.exists())
+
+    def test_answers_file_case_alias_inside_challenge_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "Public"
+            alias = Path(tmp) / "public"
+            out.mkdir()
+            if not alias.exists():
+                self.skipTest("filesystem is case-sensitive")
+            out.rmdir()
+            with self.assertRaises(ValueError):
+                make_challenge.make(out, alias / "answers.txt", FAST)
+            self.assertFalse(out.exists())
+
+    def test_answers_file_symlink_into_challenge_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            alias = Path(tmp) / "alias"
+            alias.symlink_to(out, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                make_challenge.make(out, alias / "answers.txt", FAST)
+            self.assertFalse(out.exists())
+
+    def test_answers_parent_symlink_outside_is_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            out = tmp / "public"
+            target = tmp / "target"
+            alias = tmp / "alias"
+            target.mkdir()
+            alias.symlink_to(target, target_is_directory=True)
+            make_challenge.make(out, alias / "answers.txt", FAST)
+            self.assertTrue((target / "answers.txt").is_file())
+
+    def test_answers_write_ignores_a_parent_path_swap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            out = tmp / "public"
+            private = tmp / "private"
+            moved = tmp / "private-moved"
+            private.mkdir()
+            answers = private / "answers.txt"
+            real_level2 = make_challenge.level2
+
+            def swap_parent(out_arg, settings):
+                private.rename(moved)
+                private.symlink_to(out, target_is_directory=True)
+                return real_level2(out_arg, settings)
+
+            make_challenge.level2 = swap_parent
+            try:
+                make_challenge.make(out, answers, FAST)
+            finally:
+                make_challenge.level2 = real_level2
+            self.assertFalse((out / "answers.txt").exists())
+            self.assertTrue((moved / "answers.txt").is_file())
+
+    def test_answers_write_refuses_a_parent_moved_into_the_challenge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            out = tmp / "public"
+            private = tmp / "private"
+            private.mkdir()
+            real_level2 = make_challenge.level2
+
+            def move_parent(out_arg, settings):
+                private.rename(out_arg.parent / "private")
+                return real_level2(out_arg, settings)
+
+            make_challenge.level2 = move_parent
+            try:
+                with self.assertRaises(ValueError):
+                    make_challenge.make(out, private / "answers.txt", FAST)
+            finally:
+                make_challenge.level2 = real_level2
+            self.assertFalse((out / "private" / "answers.txt").exists())
+
     def test_balance_constants_match_the_generated_list(self):
         level3 = self.tmp / "out" / "level3"
         fid, copies = make_challenge.balance_constants(level3)
@@ -123,9 +212,34 @@ class ChallengeTest(unittest.TestCase):
         duplicate = "\n".join([lines[0], lines[1], lines[1], *lines[3:]]) + "\n"
         bad_value = self.answers_text.replace(lines[1], f"{lines[1].split()[0]} 2")
         bad_salt = self.answers_text.replace(lines[0], "salt " + "A" * 32)
-        for bad in (duplicate, bad_value, bad_salt, "\n".join(lines[:-1]) + "\n"):
+        crlf = self.answers_text.replace("\n", "\r\n")
+        no_final_newline = self.answers_text.rstrip("\n")
+        salt_tab = self.answers_text.replace("salt ", "salt\t", 1)
+        for bad in (duplicate, bad_value, bad_salt, "\n".join(lines[:-1]) + "\n",
+                    crlf, no_final_newline, salt_tab):
             with self.assertRaises(ValueError):
                 check.check_guesses(bad, self.official_guesses())
+
+    def test_crlf_answers_file_is_refused_by_both_clis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            answers = Path(tmp) / "answers.txt"
+            guesses = Path(tmp) / "guesses.txt"
+            ledger = Path(tmp) / "submissions.json"
+            guesses.write_bytes(self.official_guesses().encode())
+            for newline in ("\r\n", "\r"):
+                answers.write_bytes(self.answers_text.replace("\n", newline).encode())
+                old_argv = sys.argv
+                try:
+                    sys.argv = ["check.py", "guesses", str(answers), str(guesses)]
+                    with self.assertRaises(SystemExit) as caught:
+                        check.main()
+                    self.assertIn("Refused", str(caught.exception.code))
+                finally:
+                    sys.argv = old_argv
+                with contextlib.redirect_stderr(io.StringIO()):
+                    code = submit.main(["eve", str(guesses), str(answers), str(ledger)])
+                self.assertEqual(code, 2)
+                self.assertFalse(ledger.exists())
 
     def test_opposite_guesses_score_zero(self):
         flipped = "\n".join(f"{n} {1 - int(s)}" for n, s in check.read_pairs(self.answers_text).items())
