@@ -100,6 +100,33 @@ class ChallengeTest(unittest.TestCase):
         self.assertEqual(fingerprint, self.answers_hash)
         self.assertLess(chance, 1e-5)
 
+    def test_answers_fingerprint_cannot_be_reinterpreted(self):
+        lines = self.answers_text.splitlines()
+        salt = lines[0].split()[1]
+        body = lines[1:]
+        forged = f"salt {salt[:-1]}\n{salt[-1]}{body[0]}\n" + "\n".join(body[1:]) + "\n"
+        forged_lines = forged.splitlines()
+        forged_salt = forged_lines[0].split()[1]
+        forged_body = "\n".join(forged_lines[1:]) + "\n"
+        self.assertEqual(hashlib.sha256((forged_salt + forged_body).encode()).hexdigest(),
+                         self.answers_hash)
+        with self.assertRaises(ValueError):
+            check.check_guesses(forged, self.official_guesses())
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "submissions.json"
+            with self.assertRaises(ValueError):
+                submit.submit("mallory", self.official_guesses(), forged, ledger)
+            self.assertFalse(ledger.exists())
+
+    def test_answers_file_rejects_bad_entries(self):
+        lines = self.answers_text.splitlines()
+        duplicate = "\n".join([lines[0], lines[1], lines[1], *lines[3:]]) + "\n"
+        bad_value = self.answers_text.replace(lines[1], f"{lines[1].split()[0]} 2")
+        bad_salt = self.answers_text.replace(lines[0], "salt " + "A" * 32)
+        for bad in (duplicate, bad_value, bad_salt, "\n".join(lines[:-1]) + "\n"):
+            with self.assertRaises(ValueError):
+                check.check_guesses(bad, self.official_guesses())
+
     def test_opposite_guesses_score_zero(self):
         flipped = "\n".join(f"{n} {1 - int(s)}" for n, s in check.read_pairs(self.answers_text).items())
         self.assertEqual(check.check_guesses(self.answers_text, flipped)[0], 0)

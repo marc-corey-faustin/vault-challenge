@@ -18,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vault"))
 import vault  # noqa: E402
 
 LEAK_AT = 20
+SALT_LEN = 32
+ANSWER_NAMES = tuple(f"vault-{i:02d}" for i in range(1, LEAK_AT + 1))
 PUBLISHED_FLAG = "b0e517103f3eac205f2c1c7f95ab21f1e050cc257b2f54b1b035c0c936564a15"
 PUBLISHED_ANSWERS = "ea03612dc464e39cc9e06ba6d097249bde4f135109ff909022bebe3de9b15039"
 PUBLISHED_VAULT_JSON = "5f9e4eddac9218d9563f37858f755d63d42374c4989afacfd9a4b815390b4634"
@@ -38,6 +40,27 @@ def read_pairs(text):
     return pairs
 
 
+def parse_answers(text):
+    """Parse the canonical answers file: a 32-hex salt line and 20 ordered entries."""
+    lines = text.splitlines()
+    if len(lines) != LEAK_AT + 1:
+        raise ValueError("answers file must have one salt line and 20 answer lines")
+    header = lines[0].split()
+    if len(header) != 2 or header[0] != "salt":
+        raise ValueError("answers file has a malformed salt line")
+    salt = header[1]
+    if len(salt) != SALT_LEN or any(c not in "0123456789abcdef" for c in salt):
+        raise ValueError("answers file salt must be 32 lowercase hex characters")
+    answers = {}
+    for name, line in zip(ANSWER_NAMES, lines[1:]):
+        parts = line.split()
+        if len(parts) != 2 or parts[0] != name or parts[1] not in ("0", "1"):
+            raise ValueError(f"answers file line for {name} is malformed")
+        answers[name] = parts[1]
+    body = "\n".join(lines[1:]) + "\n"
+    return salt, body, answers
+
+
 def chance_by_guessing(right, total):
     """Chance of getting at least `right` of `total` by flipping a coin."""
     return sum(comb(total, k) for k in range(right, total + 1)) / 2 ** total
@@ -50,10 +73,7 @@ def counts_as_leak(right, total):
 
 def check_guesses(answers_text, guesses_text):
     """Returns (right, total, chance, answers fingerprint)."""
-    lines = answers_text.splitlines()
-    salt = lines[0].split()[1]
-    answers_body = "\n".join(lines[1:]) + "\n"
-    answers = read_pairs(answers_body)
+    salt, answers_body, answers = parse_answers(answers_text)
     guesses = read_pairs(guesses_text)
     right = sum(guesses.get(name) == slot for name, slot in answers.items())
     fingerprint = hashlib.sha256((salt + answers_body).encode()).hexdigest()
