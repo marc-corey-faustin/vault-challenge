@@ -72,6 +72,13 @@ class ChallengeTest(unittest.TestCase):
                 make_challenge.make(out, out / "answers.txt", FAST)
             self.assertFalse(out.exists())
 
+    def test_answers_file_cannot_be_the_challenge_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "public"
+            with self.assertRaises(ValueError):
+                make_challenge.make(out, out, FAST)
+            self.assertFalse(out.exists())
+
     def test_answers_file_case_alias_inside_challenge_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "Public"
@@ -92,6 +99,60 @@ class ChallengeTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 make_challenge.make(out, alias / "answers.txt", FAST)
             self.assertFalse(out.exists())
+
+    def test_answers_parent_symlink_outside_is_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            out = tmp / "public"
+            target = tmp / "target"
+            alias = tmp / "alias"
+            target.mkdir()
+            alias.symlink_to(target, target_is_directory=True)
+            make_challenge.make(out, alias / "answers.txt", FAST)
+            self.assertTrue((target / "answers.txt").is_file())
+
+    def test_answers_write_ignores_a_parent_path_swap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            out = tmp / "public"
+            private = tmp / "private"
+            moved = tmp / "private-moved"
+            private.mkdir()
+            answers = private / "answers.txt"
+            real_level2 = make_challenge.level2
+
+            def swap_parent(out_arg, settings):
+                private.rename(moved)
+                private.symlink_to(out, target_is_directory=True)
+                return real_level2(out_arg, settings)
+
+            make_challenge.level2 = swap_parent
+            try:
+                make_challenge.make(out, answers, FAST)
+            finally:
+                make_challenge.level2 = real_level2
+            self.assertFalse((out / "answers.txt").exists())
+            self.assertTrue((moved / "answers.txt").is_file())
+
+    def test_answers_write_refuses_a_parent_moved_into_the_challenge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            out = tmp / "public"
+            private = tmp / "private"
+            private.mkdir()
+            real_level2 = make_challenge.level2
+
+            def move_parent(out_arg, settings):
+                private.rename(out_arg.parent / "private")
+                return real_level2(out_arg, settings)
+
+            make_challenge.level2 = move_parent
+            try:
+                with self.assertRaises(ValueError):
+                    make_challenge.make(out, private / "answers.txt", FAST)
+            finally:
+                make_challenge.level2 = real_level2
+            self.assertFalse((out / "private" / "answers.txt").exists())
 
     def test_balance_constants_match_the_generated_list(self):
         level3 = self.tmp / "out" / "level3"
