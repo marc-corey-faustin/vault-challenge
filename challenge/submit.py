@@ -84,7 +84,7 @@ def main(argv=None):
         return 2
     ledger = Path(argv[3]) if len(argv) == 4 else DEFAULT_LEDGER
     try:
-        leak = submit(argv[0], Path(argv[1]).read_text(), Path(argv[2]).read_text(), ledger)
+        leak = submit(argv[0], check.read_exact(argv[1]), check.read_exact(argv[2]), ledger)
     except (OSError, ValueError, IndexError) as e:
         print(f"Submission refused: {e}", file=sys.stderr)
         return 2

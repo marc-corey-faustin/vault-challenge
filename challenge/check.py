@@ -31,6 +31,11 @@ PUBLISHED_BALANCE_COPIES = (
 )
 
 
+def read_exact(path):
+    """Read a UTF-8 text file without newline translation."""
+    return Path(path).read_bytes().decode("utf-8")
+
+
 def read_pairs(text):
     pairs = {}
     for line in text.splitlines():
@@ -122,8 +127,11 @@ def main():
         ok = check_flag(sys.argv[2])
         print("Flag matches. Level 1 is broken." if ok else "Flag doesn't match.")
     elif len(sys.argv) == 4 and sys.argv[1] == "guesses":
-        right, total, chance, fingerprint = check_guesses(
-            Path(sys.argv[2]).read_text(), Path(sys.argv[3]).read_text())
+        try:
+            right, total, chance, fingerprint = check_guesses(
+                read_exact(sys.argv[2]), read_exact(sys.argv[3]))
+        except (OSError, ValueError) as e:
+            sys.exit(f"Refused: {e}")
         print(f"Answers fingerprint (should match the published one): {fingerprint}")
         if fingerprint != PUBLISHED_ANSWERS:
             print("That isn't the published answer file, so this doesn't count.")

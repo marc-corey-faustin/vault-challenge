@@ -72,13 +72,16 @@ class ChallengeTest(unittest.TestCase):
                 make_challenge.make(out, out / "answers.txt", FAST)
             self.assertFalse(out.exists())
 
-    @unittest.skipUnless(sys.platform == "darwin", "case-insensitive filesystem")
     def test_answers_file_case_alias_inside_challenge_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "Public"
-            answers = Path(tmp) / "public" / "answers.txt"
+            alias = Path(tmp) / "public"
+            out.mkdir()
+            if not alias.exists():
+                self.skipTest("filesystem is case-sensitive")
+            out.rmdir()
             with self.assertRaises(ValueError):
-                make_challenge.make(out, answers, FAST)
+                make_challenge.make(out, alias / "answers.txt", FAST)
             self.assertFalse(out.exists())
 
     def test_answers_file_symlink_into_challenge_is_refused(self):
@@ -155,6 +158,27 @@ class ChallengeTest(unittest.TestCase):
                     crlf, no_final_newline, salt_tab):
             with self.assertRaises(ValueError):
                 check.check_guesses(bad, self.official_guesses())
+
+    def test_crlf_answers_file_is_refused_by_both_clis(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            answers = Path(tmp) / "answers.txt"
+            guesses = Path(tmp) / "guesses.txt"
+            ledger = Path(tmp) / "submissions.json"
+            guesses.write_bytes(self.official_guesses().encode())
+            for newline in ("\r\n", "\r"):
+                answers.write_bytes(self.answers_text.replace("\n", newline).encode())
+                old_argv = sys.argv
+                try:
+                    sys.argv = ["check.py", "guesses", str(answers), str(guesses)]
+                    with self.assertRaises(SystemExit) as caught:
+                        check.main()
+                    self.assertIn("Refused", str(caught.exception.code))
+                finally:
+                    sys.argv = old_argv
+                with contextlib.redirect_stderr(io.StringIO()):
+                    code = submit.main(["eve", str(guesses), str(answers), str(ledger)])
+                self.assertEqual(code, 2)
+                self.assertFalse(ledger.exists())
 
     def test_opposite_guesses_score_zero(self):
         flipped = "\n".join(f"{n} {1 - int(s)}" for n, s in check.read_pairs(self.answers_text).items())
