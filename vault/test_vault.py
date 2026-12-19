@@ -382,6 +382,39 @@ class VaultTest(unittest.TestCase):
                 os.environ["VAULT_STATE_DIR"] = old
             shutil.rmtree(parent)
 
+    def test_interrupted_add_leaves_pending_state(self):
+        state_dir = Path(tempfile.mkdtemp())
+        old = os.environ.get("VAULT_STATE_DIR")
+        os.environ["VAULT_STATE_DIR"] = str(state_dir)
+        try:
+            self.add(b"v1", "a.txt")
+            header = vault.load_header(self.dir)
+            fingerprint = vault.read_list(self.dir, vault.check_keys(header))[1]
+            vault.remember(header, fingerprint)
+            real_remember = vault.remember
+
+            def fail_remember(header, fingerprint):
+                raise OSError("disk full")
+
+            vault.remember = fail_remember
+            try:
+                with self.assertRaises(OSError):
+                    vault.add(self.dir, b"v2", "b.txt", PASSWORD, b"d2", track_state=True)
+            finally:
+                vault.remember = real_remember
+            self.assertEqual(vault.last_seen(header), vault.PENDING)
+            with self.assertRaises(ValueError):
+                vault.check_last(fingerprint, vault.PENDING)
+            new_fingerprint = vault.add(self.dir, b"v3", "b.txt", PASSWORD, b"d3",
+                                        track_state=True)
+            self.assertEqual(vault.last_seen(header), new_fingerprint)
+        finally:
+            if old is None:
+                os.environ.pop("VAULT_STATE_DIR", None)
+            else:
+                os.environ["VAULT_STATE_DIR"] = old
+            shutil.rmtree(state_dir)
+
     def test_huge_argon2_setting_refused_before_hashing(self):
         header = vault.load_header(self.dir)
         header["argon2"]["passes"] = 10 ** 6
@@ -478,6 +511,34 @@ class VaultTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             vault.list_files(self.dir, PASSWORD)
 
+    def test_oversized_header_refused_before_reading(self):
+        (self.dir / "vault.json").write_bytes(b" " * (vault.MAX_HEADER + 1))
+        with self.assertRaises(ValueError):
+            vault.load_header(self.dir)
+
+    def test_save_header_refuses_oversized_header(self):
+        header = vault.load_header(self.dir)
+        before = (self.dir / "vault.json").read_bytes()
+        header["extra"] = "x" * vault.MAX_HEADER
+        with self.assertRaises(ValueError):
+            vault.save_header(self.dir, header)
+        self.assertEqual((self.dir / "vault.json").read_bytes(), before)
+
+    def test_add_refuses_oversized_list_before_writing_files(self):
+        self.add(b"x", "a.txt")
+        before = (self.dir / "files.list").read_bytes()
+        names_before = {n: set(os.listdir(self.dir / "files" / str(n))) for n in vault.SLOTS}
+        old_max = vault.MAX_JSON
+        vault.MAX_JSON = len(before) - vault.SIG_LEN
+        try:
+            with self.assertRaises(ValueError):
+                self.add(b"y", "b.txt")
+        finally:
+            vault.MAX_JSON = old_max
+        self.assertEqual((self.dir / "files.list").read_bytes(), before)
+        for n in vault.SLOTS:
+            self.assertEqual(set(os.listdir(self.dir / "files" / str(n))), names_before[n])
+
     def test_names_differing_only_in_case_are_separate_files(self):
         self.add(b"x", "report.pdf")
         self.add(b"y", "Report.pdf")
@@ -520,6 +581,13 @@ class VaultTest(unittest.TestCase):
         self.assertEqual(vault.open_file(self.dir, "a.txt", "new password"), b"real")
         with self.assertRaises(ValueError):
             vault.open_file(self.dir, "a.txt", DECOY)
+
+    def test_recover_without_decoy_cannot_reuse_old_decoy_password(self):
+        self.add(b"real", "a.txt", decoy=b"fake")
+        with self.assertRaises(ValueError):
+            vault.recover(self.dir, self.shares[:2], DECOY, None)
+        self.assertEqual(vault.open_file(self.dir, "a.txt", PASSWORD), b"real")
+        self.assertEqual(vault.open_file(self.dir, "a.txt", DECOY), b"fake")
 
     def test_interrupted_add_leaves_old_version(self):
         self.add(b"version 1", "a.txt", decoy=b"decoy one")
@@ -709,6 +777,15 @@ class CommandLineTest(unittest.TestCase):
         self.assertNotIn("slot", printed.lower())
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["state", "v"])
 
+    def test_setup_shows_credentials_when_state_write_fails(self):
+        Path(os.environ["VAULT_STATE_DIR"]).write_text("not a folder")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            printed, stopped = self.run_cli("init", self.vault)
+        self.assertIsNone(stopped)
+        self.assertIn("Real password:", printed)
+        self.assertIn("Share 1:", printed)
+        self.assertIn("Warning", err.getvalue())
+
     def test_add_open_list_with_no_slot_number(self):
         _, real, decoy = self.make_vault()
         printed, stopped = self.run_cli("add", self.vault, self.put("pnl.csv", "real numbers"),
@@ -719,6 +796,26 @@ class CommandLineTest(unittest.TestCase):
         self.assertEqual(self.run_cli("open", self.vault, "pnl.csv", "-", typed=[decoy]), ("fake numbers", None))
         self.assertEqual(self.run_cli("list", self.vault, typed=[decoy]), ("pnl.csv\n", None))
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["cover.csv", "pnl.csv", "state", "v"])
+
+    def test_add_refuses_non_regular_input(self):
+        self.make_vault()
+        fifo = self.tmp / "fifo"
+        os.mkfifo(fifo)
+        printed, stopped = self.run_cli("add", self.vault, str(fifo), typed=[])
+        self.assertEqual(printed, "")
+        self.assertIn("isn't a regular file", stopped)
+
+    def test_add_refuses_oversized_input_before_reading(self):
+        self.make_vault()
+        huge = self.tmp / "huge"
+        old_max = vault.MAX_FILE
+        vault.MAX_FILE = 16
+        try:
+            huge.write_bytes(b"x" * 17)
+            with self.assertRaises(ValueError):
+                vault.read_input(huge)
+        finally:
+            vault.MAX_FILE = old_max
 
     def test_open_replaces_output_symlink_instead_of_following_it(self):
         _, real, _ = self.make_vault()
@@ -773,21 +870,30 @@ class CommandLineTest(unittest.TestCase):
         self.assertIn("files: 1, adds so far: 1", printed)
         self.assertEqual(self.run_cli("open", self.vault, "balance.txt", "-", typed=[real]), ("balance=1000", None))
 
+    def test_bad_state_does_not_block_trust_or_recover(self):
+        printed, real, decoy = self.make_vault()
+        shares = [block.strip() for block in printed.split("Share ")[1:]]
+        shares = [share.split("\n")[1] for share in shares]
+        header = vault.load_header(self.vault)
+        state_path = vault.state_file(header)
+        state_path.write_bytes(b"\xff")
+        printed, stopped = self.run_cli("recover", self.vault,
+                                        typed=[shares[0], shares[1], decoy])
+        self.assertIsNone(stopped)
+        new = printed.split("New real password:")[1].split()[0]
+        printed, stopped = self.run_cli("trust", self.vault, typed=[new])
+        self.assertIsNone(stopped)
+        self.assertIn("trusts this copy", printed)
+        self.assertEqual(vault.last_seen(header),
+                         vault.read_list(self.vault, vault.check_keys(header))[1])
+
     def test_recover_makes_the_new_password(self):
         printed, real, decoy = self.make_vault()
         self.run_cli("add", self.vault, self.put("a.txt", "real"), "--decoy", self.put("b.txt", "fake"), typed=[real])
         shares = [block.strip() for block in printed.split("Share ")[1:]]
         shares = [share.split("\n")[1] for share in shares]
-        old_input = vault.input if hasattr(vault, "input") else None
-        answers = shares[:2]
-        vault.input = lambda prompt="": answers.pop(0)
-        try:
-            printed, stopped = self.run_cli("recover", self.vault, typed=[decoy])
-        finally:
-            if old_input is None:
-                del vault.input
-            else:
-                vault.input = old_input
+        printed, stopped = self.run_cli("recover", self.vault,
+                                        typed=[shares[0], shares[1], decoy])
         self.assertIsNone(stopped)
         new = printed.split("New real password:")[1].split()[0]
         self.assertEqual(len(new.split("-")), 8)

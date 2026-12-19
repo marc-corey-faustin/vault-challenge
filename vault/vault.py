@@ -55,9 +55,11 @@ LIST_CONTEXT = b"vault-v7 file list"
 SECRET_LEN = 64 + 32 + 32 + 32
 PASSWORD_WORDS = 8
 MAX_JSON = 10_000_000
+MAX_HEADER = 64 * 1024
 MAX_DEPTH = 200
 MAX_FILE = 2 ** 30
 MAX_LOCKED = MAX_FILE + 8 + 1120 + 16
+PENDING = "pending"
 
 
 def b64(data):
@@ -70,9 +72,14 @@ def unb64(text):
 
 def check_depth(value):
     """Refuse deeply nested JSON without relying on the decoder's recursion limit."""
-    stack = [(value, 1)]
+    stack = [(iter((value,)), 1)]
     while stack:
-        node, depth = stack.pop()
+        children, depth = stack[-1]
+        try:
+            node = next(children)
+        except StopIteration:
+            stack.pop()
+            continue
         if isinstance(node, dict):
             children = node.values()
         elif isinstance(node, list):
@@ -81,7 +88,7 @@ def check_depth(value):
             continue
         if depth > MAX_DEPTH:
             raise ValueError("vault file is nested too deeply")
-        stack.extend((child, depth + 1) for child in children)
+        stack.append((iter(children), depth + 1))
 
 
 def parse_json(raw):
@@ -166,7 +173,30 @@ def read_file(vault_dir, *parts, limit, follow_top=True):
         os.close(folder)
 
 
-def write_files(vault_dir, items, follow_top=True):
+def read_input(path):
+    """Read a regular input file, up to MAX_FILE bytes. Special files are refused."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as e:
+        raise ValueError(f"can't read {path}: {e}") from None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"{path} isn't a regular file")
+        if info.st_size > MAX_FILE:
+            raise ValueError("files over 1 GiB aren't supported")
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            data = f.read(MAX_FILE + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > MAX_FILE:
+        raise ValueError("files over 1 GiB aren't supported")
+    return data
+
+
+def write_files(vault_dir, items, follow_top=True, durable=False):
     """Write files via temp files and atomic renames; symlinks at the target are replaced."""
     staged = []
     try:
@@ -178,6 +208,9 @@ def write_files(vault_dir, items, follow_top=True):
                          dir_fd=folder)
             with os.fdopen(fd, "wb") as f:
                 f.write(data)
+                if durable:
+                    f.flush()
+                    os.fsync(f.fileno())
         for folder, tmp, target in staged:
             try:
                 if stat.S_ISDIR(os.stat(target, dir_fd=folder, follow_symlinks=False).st_mode):
@@ -186,6 +219,9 @@ def write_files(vault_dir, items, follow_top=True):
                 pass
         for folder, tmp, target in staged:
             os.replace(tmp, target, src_dir_fd=folder, dst_dir_fd=folder)
+        if durable:
+            for folder in {folder for folder, _, _ in staged}:
+                os.fsync(folder)
     except BaseException:
         for folder, tmp, _ in staged:
             try:
@@ -292,11 +328,14 @@ def find_slot(key, field, header):
 
 
 def save_header(vault_dir, header):
-    write_file(vault_dir, "vault.json", data=(json.dumps(header, indent=2) + "\n").encode())
+    data = (json.dumps(header, indent=2) + "\n").encode()
+    if len(data) > MAX_HEADER:
+        raise ValueError("vault.json is too big")
+    write_file(vault_dir, "vault.json", data=data)
 
 
 def load_header(vault_dir):
-    return parse_json(read_file(vault_dir, "vault.json", limit=MAX_JSON, follow_top=False))
+    return parse_json(read_file(vault_dir, "vault.json", limit=MAX_HEADER, follow_top=False))
 
 
 def read_list(vault_dir, public):
@@ -321,14 +360,23 @@ def read_list(vault_dir, public):
 
 def check_last(fingerprint, last_list):
     """Refuse a file list that isn't the one this computer saw last, if it remembers one."""
+    if last_list == PENDING:
+        raise ValueError("a previous add didn't finish; run: python vault.py trust VAULT_DIR")
     if last_list is not None and fingerprint != last_list:
         raise ValueError("files.list isn't the one this computer saw last: someone may have put "
                          "back an older copy of the vault")
 
 
+def encode_list(file_list):
+    data = json.dumps(file_list, sort_keys=True).encode()
+    if len(data) > MAX_JSON:
+        raise ValueError("file list is too big")
+    return data
+
+
 def write_list(vault_dir, signing_key, file_list):
     """Sign and save the file list. Returns its fingerprint, to keep next to the signing key."""
-    data = json.dumps(file_list, sort_keys=True).encode()
+    data = encode_list(file_list)
     write_file(vault_dir, "files.list", data=signing_key.sign(data, LIST_CONTEXT) + data)
     return hashlib.sha256(data).hexdigest()
 
@@ -464,19 +512,21 @@ def unpad(blob):
     return blob[8:8 + length]
 
 
-def add(vault_dir, data, name, password, decoy_data=None, last_list=None):
+def add(vault_dir, data, name, password, decoy_data=None, last_list=None, track_state=False):
     """Lock `data` into the slot `password` opens and `decoy_data` into the other slot.
 
     Use the real password: the password you give decides which slot gets `data`. Returns the
-    file list's new fingerprint.
+    file list's new fingerprint. `track_state` keeps this computer's rollback state in step.
     """
     header = load_header(vault_dir)
     check_keys(header)
     slot, _, signer, name_key = unlock(header, password)
-    return add_unlocked(vault_dir, slot, signer, name_key, data, name, decoy_data, last_list)
+    return add_unlocked(vault_dir, slot, signer, name_key, data, name, decoy_data, last_list,
+                        track_state)
 
 
-def add_unlocked(vault_dir, slot, signer, name_key, data, name, decoy_data=None, last_list=None):
+def add_unlocked(vault_dir, slot, signer, name_key, data, name, decoy_data=None, last_list=None,
+                 track_state=False):
     """Encrypt and list a file in both slots, then sign the updated list.
 
     `slot`, `signer` and `name_key` come from unlock(). The two ciphertexts have the same
@@ -505,11 +555,18 @@ def add_unlocked(vault_dir, slot, signer, name_key, data, name, decoy_data=None,
     secrets.SystemRandom().shuffle(order)
     locked = {n: SUITE.encrypt(pad(contents[n], size), public_key(header, n), info=file_label(name))
               for n in order}
-    write_files(vault_dir, [(("files", str(n), f"{fid}.locked"), locked[n]) for n in order], follow_top=False)
     file_list["files"][fid] = {"copies": [hashlib.sha256(locked[n]).hexdigest() for n in SLOTS],
                                "name": lock_name(name_key, name)}
     file_list["counter"] += 1
-    return write_list(vault_dir, signer, file_list)
+    encode_list(file_list)
+    if track_state:
+        mark_pending(header)
+    write_files(vault_dir, [(("files", str(n), f"{fid}.locked"), locked[n]) for n in order],
+                follow_top=False)
+    new_fingerprint = write_list(vault_dir, signer, file_list)
+    if track_state:
+        remember(header, new_fingerprint)
+    return new_fingerprint
 
 
 def read_listed(vault_dir, public, fid, last_list=None):
@@ -575,7 +632,14 @@ def recover(vault_dir, shares, new_password, decoy_password=None):
     check_keys(header)
     n, secret = find_slot(shamir_mnemonic.combine_mnemonics(shares),
                           "recovery_locked_keys", header)
+    new_key = password_key(new_password, header["argon2"])
     if decoy_password is None:
+        try:
+            unlock_keys(new_key, header["slots"][1 - n]["locked_keys"], header, 1 - n)
+        except Exception:
+            pass
+        else:
+            raise ValueError("the new password can't be the old decoy password")
         decoy_key, decoy_secret = os.urandom(32), os.urandom(SECRET_LEN)
     else:
         decoy_key = password_key(decoy_password, header["argon2"])
@@ -583,7 +647,7 @@ def recover(vault_dir, shares, new_password, decoy_password=None):
             decoy_secret = unlock_keys(decoy_key, header["slots"][1 - n]["locked_keys"], header, 1 - n)
         except Exception:
             raise ValueError("that isn't the decoy password") from None
-    header["slots"][n]["locked_keys"] = lock_keys(password_key(new_password, header["argon2"]),
+    header["slots"][n]["locked_keys"] = lock_keys(new_key,
                                                   secret, header, n)
     header["slots"][1 - n]["locked_keys"] = lock_keys(decoy_key, decoy_secret, header, 1 - n)
     header["keys_signature"] = b64(signing_private_key(secret).sign(keys_message(header), KEYS_CONTEXT))
@@ -647,8 +711,14 @@ def state_file(header):
     return folder / (hashlib.sha256(header["sign_public"].encode()).hexdigest()[:32] + ".list")
 
 
+def write_state(header, text):
+    path = state_file(header)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_files(path.parent, [((path.name,), text.encode())], follow_top=True, durable=True)
+
+
 def last_seen(header):
-    """The fingerprint remembered for this vault, or None if this computer has never seen it."""
+    """The remembered fingerprint, PENDING after an interrupted add, or None on first use."""
     path = state_file(header)
     try:
         os.lstat(path)
@@ -658,13 +728,20 @@ def last_seen(header):
         return None
     except OSError as e:
         raise ValueError(f"can't read the state file: {e}") from None
-    return read_file(path.parent, path.name, limit=128, follow_top=True).decode().strip()
+    text = read_file(path.parent, path.name, limit=128, follow_top=True).decode().strip()
+    if text == PENDING:
+        return PENDING
+    if len(text) != 64 or any(c not in "0123456789abcdef" for c in text):
+        raise ValueError("the state file is malformed")
+    return text
 
 
 def remember(header, fingerprint):
-    path = state_file(header)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    write_files(path.parent, [((path.name,), (fingerprint + "\n").encode())], follow_top=True)
+    write_state(header, fingerprint + "\n")
+
+
+def mark_pending(header):
+    write_state(header, PENDING + "\n")
 
 
 def ask_password(prompt="Vault password: "):
@@ -711,7 +788,6 @@ def run(args):
         decoy = None if args.one_password else make_password()
         _, shares = init(args.vault, password, decoy)
         header = load_header(args.vault)
-        remember(header, read_list(args.vault, check_keys(header))[1])
         print(f"Vault made in {args.vault}\n")
         print(f"Real password:  {password}")
         if decoy is None:
@@ -729,16 +805,24 @@ def run(args):
         for i, share in enumerate(shares, 1):
             print(f"Share {i}:\n{share}\n")
         print(CLEAR_NOTE)
+        try:
+            remember(header, read_list(args.vault, check_keys(header))[1])
+        except (OSError, ValueError) as e:
+            print(f"Warning: couldn't remember this vault's state: {e}", file=sys.stderr)
+            print(f"After fixing the state folder, run: python vault.py trust {args.vault}",
+                  file=sys.stderr)
         return
     header = load_header(args.vault)
     check_keys(header)
-    last = last_seen(header)
+    last = last_seen(header) if args.cmd in ("add", "open", "list") else None
+    if args.cmd == "add" and last == PENDING:
+        raise ValueError(f"a previous add didn't finish; run: python vault.py trust {args.vault}")
     if args.cmd == "add":
         name = args.name or Path(args.file).name
-        decoy = Path(args.decoy).read_bytes() if args.decoy else None
-        new = add(args.vault, Path(args.file).read_bytes(), name, ask_password("Real password: "),
-                  decoy, last)
-        remember(header, new)
+        data = read_input(args.file)
+        decoy = read_input(args.decoy) if args.decoy else None
+        add(args.vault, data, name, ask_password("Real password: "), decoy, last,
+            track_state=True)
         print(f"Locked {name}")
         if args.decoy:
             print(f"{args.file} and {args.decoy} are still on this computer, unlocked. Delete them "
@@ -773,7 +857,7 @@ def run(args):
                      "you restored or synced this vault on purpose, run: "
                      f"python vault.py trust {args.vault}")
     elif args.cmd == "recover":
-        shares = [input(f"Paste share {i}: ").strip() for i in (1, 2)]
+        shares = [ask_password(f"Paste share {i}: ").strip() for i in (1, 2)]
         password = make_password()
         decoy = ask_password("Decoy password (press Enter if this vault has none): ")
         if not decoy:
