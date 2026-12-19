@@ -119,6 +119,7 @@ class ChallengeTest(unittest.TestCase):
         output = self.run_guesses(fake)
         self.assertIn("isn't the published answer file", output)
         self.assertNotIn("That counts as a leak.", output)
+        self.assertNotIn("20 of 20 right", output)
 
     def test_level3_untouched_is_not_broken(self):
         verdict = check.check_forge(self.tmp / "out" / "level3", self.vault_hash, self.list_hash)

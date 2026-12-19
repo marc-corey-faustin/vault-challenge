@@ -110,18 +110,19 @@ def main():
     elif len(sys.argv) == 4 and sys.argv[1] == "guesses":
         right, total, chance, fingerprint = check_guesses(
             Path(sys.argv[2]).read_text(), Path(sys.argv[3]).read_text())
-        if chance:
-            chance_text = f"{100 * chance:.3g}% (1 in {1 / chance:,.0f})"
-        else:
-            chance_text = "effectively zero"
-        print(f"{right} of {total} right. Chance of that by guessing: {chance_text}")
         print(f"Answers fingerprint (should match the published one): {fingerprint}")
         if fingerprint != PUBLISHED_ANSWERS:
             print("That isn't the published answer file, so this doesn't count.")
-        elif counts_as_leak(right, total):
-            print("That counts as a leak.")
         else:
-            print("Not a leak.")
+            if chance:
+                chance_text = f"{100 * chance:.3g}% (1 in {1 / chance:,.0f})"
+            else:
+                chance_text = "effectively zero"
+            print(f"{right} of {total} right. Chance of that by guessing: {chance_text}")
+            if counts_as_leak(right, total):
+                print("That counts as a leak.")
+            else:
+                print("Not a leak.")
     elif len(sys.argv) == 3 and sys.argv[1] == "forge":
         print(check_forge(sys.argv[2]))
     else:
