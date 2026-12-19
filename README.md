@@ -26,6 +26,14 @@ Check a flag: `python challenge/check.py flag "FLAG{...}"`
 
 `levels/level2/before/` and `levels/level2/after/` hold 20 vaults, each copied twice with 5 files added in between. For each vault, say which compartment (0 or 1) is real. Send one line per vault, like `vault-01 0`. Only one guess file per challenger is accepted. All 20 must be right to count as a leak; a random file has a 1 in 1,048,576 chance of doing that. The checker also refuses to give a verdict for an answer file whose fingerprint isn't the published one.
 
+To submit, send your guess file privately to the organizer and identify yourself. The organizer verifies that identity, then runs:
+
+```
+python challenge/submit.py CHALLENGER_ID guesses.txt /path/to/answers.txt
+```
+
+The helper checks the official answer file, records one attempt in `challenge/.submissions.json`, and prints only `Result: LEAK` or `Result: NOT A LEAK`; it does not reveal the score or chance. It refuses a second attempt from the same ID, but IDs are self-asserted, so the organizer must verify identity out of band. Keep the answers file and submission ledger private; back up the ledger if you need to preserve the one-attempt history. Use this helper for submissions rather than running `check.py guesses` repeatedly, since that diagnostic command does print the score.
+
 Answers SHA-256 (so you can check later that I didn't change them): `ea03612dc464e39cc9e06ba6d097249bde4f135109ff909022bebe3de9b15039`
 
 ## Level 3: forge a file

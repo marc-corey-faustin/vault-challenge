@@ -1,6 +1,7 @@
 import contextlib
 import hashlib
 import io
+import json
 import shutil
 import stat
 import sys
@@ -10,6 +11,7 @@ from pathlib import Path
 
 import check
 import make_challenge
+import submit
 import vault
 
 FAST = {"memory_mib": 8, "passes": 1, "lanes": 1}
@@ -46,6 +48,10 @@ class ChallengeTest(unittest.TestCase):
                 sys.argv = old_argv
                 check.PUBLISHED_ANSWERS = old_published
             return out.getvalue()
+
+    def official_guesses(self):
+        return "\n".join(line for line in self.answers_text.splitlines()
+                         if line.startswith("vault-")) + "\n"
 
     def test_layout(self):
         out = self.tmp / "out"
@@ -120,6 +126,60 @@ class ChallengeTest(unittest.TestCase):
         self.assertIn("isn't the published answer file", output)
         self.assertNotIn("That counts as a leak.", output)
         self.assertNotIn("20 of 20 right", output)
+
+    def test_submit_records_one_attempt_without_score(self):
+        guesses = self.official_guesses()
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "submissions.json"
+            old = check.PUBLISHED_ANSWERS
+            try:
+                check.PUBLISHED_ANSWERS = self.answers_hash
+                self.assertTrue(submit.submit("Alice", guesses, self.answers_text, ledger))
+                with self.assertRaises(ValueError):
+                    submit.submit("alice", guesses, self.answers_text, ledger)
+            finally:
+                check.PUBLISHED_ANSWERS = old
+            data = json.loads(ledger.read_text())
+            self.assertEqual(set(data["submissions"]), {"alice"})
+            record = data["submissions"]["alice"]
+            self.assertEqual(record["result"], "leak")
+            self.assertNotIn("right", record)
+            self.assertNotIn("chance", record)
+            self.assertEqual(stat.S_IMODE(ledger.stat().st_mode), 0o600)
+
+    def test_submit_rejects_unofficial_answers_without_recording(self):
+        fake = "salt " + "0" * 32 + "\n" + self.official_guesses()
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "submissions.json"
+            with self.assertRaises(ValueError):
+                submit.submit("bob", self.official_guesses(), fake, ledger)
+            self.assertFalse(ledger.exists())
+
+    def test_submit_rejects_incomplete_guesses_without_recording(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "submissions.json"
+            with self.assertRaises(ValueError):
+                submit.submit("carol", "vault-01 0\n", self.answers_text, ledger)
+            self.assertFalse(ledger.exists())
+
+    def test_submit_cli_prints_only_the_verdict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "submissions.json"
+            answers = Path(tmp) / "answers.txt"
+            guesses = Path(tmp) / "guesses.txt"
+            answers.write_text(self.answers_text)
+            guesses.write_text(self.official_guesses())
+            old = check.PUBLISHED_ANSWERS
+            try:
+                check.PUBLISHED_ANSWERS = self.answers_hash
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    code = submit.main(["dave", str(guesses), str(answers), str(ledger)])
+            finally:
+                check.PUBLISHED_ANSWERS = old
+            self.assertEqual(code, 0)
+            self.assertIn("Result: LEAK", out.getvalue())
+            self.assertNotIn("20 of 20", out.getvalue())
+            self.assertNotIn("Chance", out.getvalue())
 
     def test_level3_untouched_is_not_broken(self):
         verdict = check.check_forge(self.tmp / "out" / "level3", self.vault_hash, self.list_hash)
