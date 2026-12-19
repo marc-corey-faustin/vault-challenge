@@ -67,6 +67,21 @@ class ChallengeTest(unittest.TestCase):
         self.assertEqual(set(entries), {fid})
         self.assertEqual(tuple(entries[fid]["copies"]), copies)
 
+    def test_published_constants_match_level3_artifacts(self):
+        level3 = Path(__file__).resolve().parent.parent / "levels" / "level3"
+        header = vault.load_header(level3)
+        file_list, fingerprint = vault.read_list(level3, vault.check_keys(header))
+        self.assertEqual(fingerprint, check.PUBLISHED_LIST)
+        self.assertEqual(hashlib.sha256((level3 / "vault.json").read_bytes()).hexdigest(),
+                         check.PUBLISHED_VAULT_JSON)
+        self.assertIn(check.PUBLISHED_BALANCE_ID, file_list["files"])
+        self.assertEqual(tuple(file_list["files"][check.PUBLISHED_BALANCE_ID]["copies"]),
+                         check.PUBLISHED_BALANCE_COPIES)
+
+    def test_published_answers_fingerprint_matches_readme(self):
+        readme = (Path(__file__).resolve().parent.parent / "README.md").read_text()
+        self.assertIn(check.PUBLISHED_ANSWERS, readme)
+
     def test_answers_not_in_challenge_files(self):
         secret_salt = self.answers_text.splitlines()[0].split()[1]
         for path in (self.tmp / "out").rglob("*"):
