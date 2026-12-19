@@ -46,7 +46,10 @@ Check it: `python challenge/check.py forge levels/level3`
 - The vault doesn't delete your original files, and a file you open to disk stays unlocked. `vault.py open VAULT NAME -` prints a file without saving it.
 - Malware on your unlocked computer can read a password as you type it. Nothing in the vault stops that.
 - Recovery resets the password, not the keys. Someone holding an old `vault.json` and the old password can still open files.
-- Any 2 recovery shares open the real files on their own, without a password. Guard them like the password. Recovering also needs the decoy password, because both compartments get rewritten.
+- Any 2 recovery shares can reset the real password and open the real files on their own,
+  without either password. Guard them like the password. Recovery asks for the decoy password
+  too, because both compartments get rewritten. If you recover without it, the real password
+  is still reset, but the old decoy password stops working for good.
 - How many files there are, how often you add, and each file's size class (1 KB, 2 KB, 4 KB...) are visible without a password. Replacing a file shows too, because it keeps its id.
 - File names are hidden without a password, but either password shows all of them, because each real file and its decoy share a name. Pick names that fit the decoy too.
 - On a computer that has never seen the vault, putting back an older `files.list` together with older copies of some files makes those older versions open. That's the same as restoring an old copy of the folder.

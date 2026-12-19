@@ -93,6 +93,7 @@ LIST_CONTEXT = b"vault-v7 file list"
 SECRET_LEN = 64 + 32 + 32 + 32  # ML-KEM seed, X25519 key, ML-DSA seed, name key
 PASSWORD_WORDS = 8  # 8 words from a 1,024-word list is 80 bits
 MAX_JSON = 10_000_000  # bytes; vault.json and files.list are far smaller
+MAX_DEPTH = 200  # nested arrays/objects; Python 3.15's JSON decoder no longer raises on these
 MAX_FILE = 2 ** 30  # largest file the vault takes, 1 GiB
 MAX_LOCKED = MAX_FILE + 8 + 1120 + 16  # padded file + length + X-Wing ciphertext + GCM tag
 
@@ -103,6 +104,22 @@ def b64(data):
 
 def unb64(text):
     return base64.b64decode(text, validate=True)
+
+
+def check_depth(value):
+    """Refuse deeply nested JSON without relying on the decoder's recursion limit."""
+    stack = [(value, 1)]
+    while stack:
+        node, depth = stack.pop()
+        if isinstance(node, dict):
+            children = node.values()
+        elif isinstance(node, list):
+            children = node
+        else:
+            continue
+        if depth > MAX_DEPTH:
+            raise ValueError("vault file is nested too deeply")
+        stack.extend((child, depth + 1) for child in children)
 
 
 def parse_json(raw):
@@ -117,9 +134,11 @@ def parse_json(raw):
     if len(raw) > MAX_JSON:
         raise ValueError("vault file is too big")
     try:
-        return json.loads(raw, object_pairs_hook=no_repeats, parse_constant=no_constants)
+        value = json.loads(raw, object_pairs_hook=no_repeats, parse_constant=no_constants)
     except RecursionError:
         raise ValueError("vault file is nested too deeply") from None
+    check_depth(value)
+    return value
 
 
 def open_folder(vault_dir, *parts):
@@ -604,9 +623,10 @@ def recover(vault_dir, shares, new_password, decoy_password=None):
 
     Asks for the decoy password too, because both slots' locked keys are rewritten: changing
     only the real one would show which slot is real to anyone with copies from before and after.
-    With no decoy password (a one-password vault) the other slot is locked again with a new
-    random key that is thrown away. If that vault did have a decoy password, it stops working.
-    Fewer than 2 shares raise MnemonicError. Shares from another vault raise ValueError.
+    If the decoy password isn't supplied, the other slot is locked again with a new random key
+    that is thrown away. For a one-password vault that is the only option; for a two-password
+    vault it means the old decoy password stops working. Fewer than 2 shares raise MnemonicError.
+    Shares from another vault raise ValueError.
     """
     if new_password == decoy_password:
         raise ValueError("the new password can't be the decoy password")
@@ -792,7 +812,11 @@ def run(args):
             sys.stdout.buffer.write(data)
             sys.stdout.buffer.flush()
         else:
-            Path(args.out).write_bytes(data)
+            out = Path(args.out)
+            try:
+                write_files(out.parent, [((out.name,), data)])
+            except (OSError, ValueError) as e:
+                sys.exit(f"Couldn't write {out}: {e}")
             print(f"Opened {args.name} to {args.out}. That copy is unlocked: delete it when you're done.")
     elif args.cmd == "list":
         try:

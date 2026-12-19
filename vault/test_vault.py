@@ -335,6 +335,14 @@ class VaultTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             vault.load_header(self.dir)
 
+    def test_json_depth_limit_allows_normal_nesting(self):
+        value = 0
+        for _ in range(vault.MAX_DEPTH):
+            value = [value]
+        vault.parse_json(json.dumps(value).encode())
+        with self.assertRaises(ValueError):
+            vault.parse_json(json.dumps([value]).encode())
+
     def test_tampered_copy_in_either_slot_blocks_both_passwords(self):
         # Opening checks both slots, so a tampered copy can't be used to learn which is real.
         for slot in vault.SLOTS:
@@ -614,6 +622,20 @@ class CommandLineTest(unittest.TestCase):
         self.assertEqual(self.run_cli("open", self.vault, "pnl.csv", "-", typed=[decoy]), ("fake numbers", None))
         self.assertEqual(self.run_cli("list", self.vault, typed=[decoy]), ("pnl.csv\n", None))
         self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["cover.csv", "pnl.csv", "state", "v"])
+
+    def test_open_replaces_output_symlink_instead_of_following_it(self):
+        _, real, _ = self.make_vault()
+        self.run_cli("add", self.vault, self.put("pnl.csv", "real numbers"), typed=[real])
+        target = self.tmp / "important.txt"
+        target.write_bytes(b"ORIGINAL")
+        out = self.tmp / "out.txt"
+        out.symlink_to(target)
+        printed, stopped = self.run_cli("open", self.vault, "pnl.csv", str(out), typed=[real])
+        self.assertIsNone(stopped)
+        self.assertIn("Opened", printed)
+        self.assertEqual(target.read_bytes(), b"ORIGINAL")
+        self.assertFalse(out.is_symlink())
+        self.assertEqual(out.read_bytes(), b"real numbers")
 
     def test_one_password_vault_from_the_command_line(self):
         printed, stopped = self.run_cli("init", self.vault, "--one-password")
