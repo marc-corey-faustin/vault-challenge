@@ -85,19 +85,38 @@ def make(out_dir, answers_file, settings=vault.DEFAULT_ARGON2):
     answers = level2(out / "level2", settings)
     vault_hash, list_hash = level3(out / "level3", settings)
     salt = secrets.token_hex(16)
-    Path(answers_file).write_text(f"salt {salt}\n" + answers)
+    fd = os.open(answers_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            fd = -1
+            f.write(f"salt {salt}\n" + answers)
+    finally:
+        if fd >= 0:
+            os.close(fd)
     return flag_hash, sha256(salt + answers), vault_hash, list_hash
+
+
+def balance_constants(level3_dir):
+    """The balance file id and copy hashes to pin in check.py after a regeneration."""
+    header = vault.load_header(level3_dir)
+    file_list = vault.read_list(level3_dir, vault.check_keys(header))[0]
+    (fid, entry), = file_list["files"].items()
+    return fid, tuple(entry["copies"])
 
 
 def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     flag_hash, answers_hash, vault_hash, list_hash = make(sys.argv[1], sys.argv[2])
+    balance_id, balance_copies = balance_constants(Path(sys.argv[1]) / "level3")
     print(f"Challenge files written to {sys.argv[1]}")
     print(f"Level 1 flag SHA-256:    {flag_hash}")
     print(f"Level 2 answers SHA-256: {answers_hash}")
     print(f"Level 3 vault.json SHA-256: {vault_hash}")
     print(f"Level 3 file list SHA-256:  {list_hash}")
+    print(f"Level 3 balance file id:    {balance_id}")
+    print(f"Level 3 balance copies:     {balance_copies[0]} {balance_copies[1]}")
     print(f"Keep {sys.argv[2]} private. It holds the level 2 answers.")
 
 

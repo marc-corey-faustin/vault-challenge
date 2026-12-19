@@ -2,6 +2,7 @@ import contextlib
 import hashlib
 import io
 import shutil
+import stat
 import sys
 import tempfile
 import unittest
@@ -54,6 +55,17 @@ class ChallengeTest(unittest.TestCase):
                 self.assertTrue((out / "level2" / copy / name / "vault.json").exists())
         self.assertFalse((out / "level2" / "work").exists())
         self.assertEqual(len(check.read_pairs(self.answers_text)), 20)
+
+    def test_answers_file_is_private(self):
+        self.assertEqual(stat.S_IMODE(self.answers_file.stat().st_mode), 0o600)
+
+    def test_balance_constants_match_the_generated_list(self):
+        level3 = self.tmp / "out" / "level3"
+        fid, copies = make_challenge.balance_constants(level3)
+        header = vault.load_header(level3)
+        entries = vault.read_list(level3, vault.check_keys(header))[0]["files"]
+        self.assertEqual(set(entries), {fid})
+        self.assertEqual(tuple(entries[fid]["copies"]), copies)
 
     def test_answers_not_in_challenge_files(self):
         secret_salt = self.answers_text.splitlines()[0].split()[1]
