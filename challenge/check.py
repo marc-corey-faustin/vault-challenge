@@ -26,6 +26,7 @@ import vault  # noqa: E402
 
 LEAK_AT = 20  # all vaults; the README also limits each challenger to one guess file
 PUBLISHED_FLAG = "b0e517103f3eac205f2c1c7f95ab21f1e050cc257b2f54b1b035c0c936564a15"
+PUBLISHED_ANSWERS = "ea03612dc464e39cc9e06ba6d097249bde4f135109ff909022bebe3de9b15039"
 PUBLISHED_VAULT_JSON = "5f9e4eddac9218d9563f37858f755d63d42374c4989afacfd9a4b815390b4634"
 PUBLISHED_LIST = "08c26a6078c24b37d9237cbe0374748504322b92762b96e87fd5b397be0750b2"
 PUBLISHED_BALANCE_ID = "4e31fe5c83dc5593c287dcdc913bee7e"
@@ -50,9 +51,9 @@ def chance_by_guessing(right, total):
     return sum(comb(total, k) for k in range(right, total + 1)) / 2 ** total
 
 
-def counts_as_leak(right):
+def counts_as_leak(right, total):
     """Whether a Level 2 score is high enough to count as a leak."""
-    return right >= LEAK_AT
+    return total == LEAK_AT and right == LEAK_AT
 
 
 def check_guesses(answers_text, guesses_text):
@@ -108,11 +109,19 @@ def main():
         print("Flag matches. Level 1 is broken." if ok else "Flag doesn't match.")
     elif len(sys.argv) == 4 and sys.argv[1] == "guesses":
         right, total, chance, fingerprint = check_guesses(
-            open(sys.argv[2]).read(), open(sys.argv[3]).read())
-        print(f"{right} of {total} right. Chance of that by guessing: {100 * chance:.3g}%"
-                  f" (1 in {1 / chance:,.0f})")
-        print("That counts as a leak." if counts_as_leak(right) else "Not a leak.")
+            Path(sys.argv[2]).read_text(), Path(sys.argv[3]).read_text())
+        if chance:
+            chance_text = f"{100 * chance:.3g}% (1 in {1 / chance:,.0f})"
+        else:
+            chance_text = "effectively zero"
+        print(f"{right} of {total} right. Chance of that by guessing: {chance_text}")
         print(f"Answers fingerprint (should match the published one): {fingerprint}")
+        if fingerprint != PUBLISHED_ANSWERS:
+            print("That isn't the published answer file, so this doesn't count.")
+        elif counts_as_leak(right, total):
+            print("That counts as a leak.")
+        else:
+            print("Not a leak.")
     elif len(sys.argv) == 3 and sys.argv[1] == "forge":
         print(check_forge(sys.argv[2]))
     else:

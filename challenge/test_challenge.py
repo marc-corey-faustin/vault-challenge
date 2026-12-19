@@ -1,4 +1,6 @@
+import contextlib
 import hashlib
+import io
 import shutil
 import sys
 import tempfile
@@ -24,6 +26,25 @@ class ChallengeTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp)
+
+    def run_guesses(self, answers_text, published=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            answers = Path(tmp) / "answers.txt"
+            guesses = Path(tmp) / "guesses.txt"
+            answers.write_text(answers_text)
+            guesses.write_text(answers_text)
+            old_argv = sys.argv
+            old_published = check.PUBLISHED_ANSWERS
+            try:
+                sys.argv = ["check.py", "guesses", str(answers), str(guesses)]
+                if published is not None:
+                    check.PUBLISHED_ANSWERS = published
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    check.main()
+            finally:
+                sys.argv = old_argv
+                check.PUBLISHED_ANSWERS = old_published
+            return out.getvalue()
 
     def test_layout(self):
         out = self.tmp / "out"
@@ -55,9 +76,22 @@ class ChallengeTest(unittest.TestCase):
         self.assertEqual(check.chance_by_guessing(0, 20), 1.0)
 
     def test_leak_requires_every_vault(self):
-        self.assertFalse(check.counts_as_leak(19))
-        self.assertTrue(check.counts_as_leak(20))
+        self.assertFalse(check.counts_as_leak(19, 20))
+        self.assertTrue(check.counts_as_leak(20, 20))
+        self.assertFalse(check.counts_as_leak(20, 21))
         self.assertEqual(check.chance_by_guessing(check.LEAK_AT, 20), 1 / 2 ** 20)
+
+    def test_published_answers_can_count_as_a_leak(self):
+        output = self.run_guesses(self.answers_text, self.answers_hash)
+        self.assertIn("That counts as a leak.", output)
+        self.assertNotIn("isn't the published answer file", output)
+
+    def test_self_made_answers_do_not_count(self):
+        fake = "salt " + "0" * 32 + "\n" + "\n".join(
+            f"vault-{i:02d} 0" for i in range(1, 21)) + "\n"
+        output = self.run_guesses(fake)
+        self.assertIn("isn't the published answer file", output)
+        self.assertNotIn("That counts as a leak.", output)
 
     def test_level3_untouched_is_not_broken(self):
         verdict = check.check_forge(self.tmp / "out" / "level3", self.vault_hash, self.list_hash)
