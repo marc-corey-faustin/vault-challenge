@@ -286,6 +286,69 @@ class VaultTest(unittest.TestCase):
         finally:
             shutil.rmtree(outside)
 
+    def test_vault_folder_symlink_refused(self):
+        target = Path(tempfile.mkdtemp())
+        link_parent = Path(tempfile.mkdtemp())
+        link = link_parent / "vault"
+        try:
+            link.symlink_to(target, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                vault.init(link, "a", "b", FAST)
+            self.assertEqual(list(target.iterdir()), [])
+            vault.init(target, "a", "b", FAST)
+            with self.assertRaises(ValueError):
+                vault.load_header(link)
+            with self.assertRaises(ValueError):
+                vault.load_header(str(link) + "/")
+            with self.assertRaises(ValueError):
+                vault.load_header(str(link) + "/.")
+        finally:
+            shutil.rmtree(target)
+            shutil.rmtree(link_parent)
+
+    def test_output_can_use_symlinked_folder(self):
+        target = Path(tempfile.mkdtemp())
+        link_parent = Path(tempfile.mkdtemp())
+        link = link_parent / "out"
+        try:
+            link.symlink_to(target, target_is_directory=True)
+            vault.write_files(link, [(("x.txt",), b"data")])
+            self.assertEqual((target / "x.txt").read_bytes(), b"data")
+        finally:
+            shutil.rmtree(target)
+            shutil.rmtree(link_parent)
+
+    def test_state_symlink_is_replaced_not_followed(self):
+        state_dir = Path(tempfile.mkdtemp())
+        old = os.environ.get("VAULT_STATE_DIR")
+        os.environ["VAULT_STATE_DIR"] = str(state_dir)
+        try:
+            header = vault.load_header(self.dir)
+            path = vault.state_file(header)
+            victim = state_dir / "victim.txt"
+            victim.write_text("ORIGINAL")
+            path.symlink_to(victim)
+            vault.remember(header, "a" * 64)
+            self.assertEqual(victim.read_text(), "ORIGINAL")
+            self.assertFalse(path.is_symlink())
+            self.assertEqual(path.read_text(), "a" * 64 + "\n")
+            self.assertEqual(vault.last_seen(header), "a" * 64)
+            victim.write_text("b" * 64)
+            path.unlink()
+            path.symlink_to(victim)
+            with self.assertRaises(ValueError):
+                vault.last_seen(header)
+            path.unlink()
+            path.symlink_to(state_dir / "missing")
+            with self.assertRaises(ValueError):
+                vault.last_seen(header)
+        finally:
+            if old is None:
+                os.environ.pop("VAULT_STATE_DIR", None)
+            else:
+                os.environ["VAULT_STATE_DIR"] = old
+            shutil.rmtree(state_dir)
+
     def test_huge_argon2_setting_refused_before_hashing(self):
         header = vault.load_header(self.dir)
         header["argon2"]["passes"] = 10 ** 6

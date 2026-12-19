@@ -41,7 +41,9 @@ Check it: `python challenge/check.py forge levels/level3`
 ## Known limits
 
 - On a computer that has never seen the vault, a copy of the whole folder from an earlier day still opens. A computer that made the vault or added to it remembers the newest file list and refuses an older copy, until you run `vault.py trust`.
-- Either password can add files. Someone you give the decoy password to can add or replace files in both compartments. They still can't read the real ones.
+- Either password can add files. Someone you give the decoy password to can add or replace files in both compartments. They still can't read the real ones. They can also re-sign a damaged `vault.json` with the shared signing key, so the real password and recovery can stop working.
+- Anyone with write access to the vault folder can delete or corrupt the vault. Keep backups if availability matters.
+- The vault folder path itself must not be a symlink; symlinked folders inside it are refused.
 - Add with the real password. The password you type decides which compartment gets your file, so adding with the decoy password puts the two files the other way round.
 - The vault doesn't delete your original files, and a file you open to disk stays unlocked. `vault.py open VAULT NAME -` prints a file without saving it.
 - Malware on your unlocked computer can read a password as you type it. Nothing in the vault stops that.

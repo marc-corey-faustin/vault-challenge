@@ -41,6 +41,9 @@ exists; they can't tell from the files whether anyone has its password. Recovery
 password, not the keys: someone holding an old vault.json and the old password can still
 open files. Either password can add files,
 so a person you give the decoy password to can add or replace files in both compartments.
+They can also re-sign a damaged vault.json with the shared signing key, so the real password
+and recovery can stop working. They still can't read the real ones. Anyone with write access
+can delete or corrupt the vault, so keep backups if availability matters.
 Add with the real password: the password you type decides which compartment gets your file.
 
 Usage:
@@ -153,14 +156,16 @@ def parse_json(raw):
     return value
 
 
-def open_folder(vault_dir, *parts):
+def open_folder(vault_dir, *parts, follow_top=True):
     """Open a folder inside the vault without following symlinks on the way.
 
     Returns a folder handle; reads and writes go through it, so swapping a folder for a
-    symlink halfway through can't send a write outside the vault.
+    symlink halfway through can't send a write outside the vault. Vault operations pass
+    follow_top=False so the vault folder itself can't be a symlink either.
     """
+    flags = os.O_RDONLY | os.O_DIRECTORY | (0 if follow_top else os.O_NOFOLLOW)
     try:
-        fd = os.open(vault_dir, os.O_RDONLY | os.O_DIRECTORY)
+        fd = os.open(Path(vault_dir), flags)
     except OSError:
         raise ValueError(f"{vault_dir} isn't a vault folder") from None
     try:
@@ -177,9 +182,9 @@ def open_folder(vault_dir, *parts):
         raise
 
 
-def read_file(vault_dir, *parts, limit):
+def read_file(vault_dir, *parts, limit, follow_top=True):
     """Read a regular file inside the vault, up to `limit` bytes. Anything else is refused."""
-    folder = open_folder(vault_dir, *parts[:-1])
+    folder = open_folder(vault_dir, *parts[:-1], follow_top=follow_top)
     try:
         try:
             fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
@@ -204,7 +209,7 @@ def read_file(vault_dir, *parts, limit):
         os.close(folder)
 
 
-def write_files(vault_dir, items):
+def write_files(vault_dir, items, follow_top=True):
     """Write each (path parts, data) to a new temp file in its folder, then rename them all.
 
     Every file is fully written before any rename, so an interruption can't leave a
@@ -214,7 +219,7 @@ def write_files(vault_dir, items):
     staged = []
     try:
         for parts, data in items:
-            folder = open_folder(vault_dir, *parts[:-1])
+            folder = open_folder(vault_dir, *parts[:-1], follow_top=follow_top)
             tmp = f".tmp-{secrets.token_hex(8)}"
             staged.append((folder, tmp, parts[-1]))
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
@@ -242,7 +247,7 @@ def write_files(vault_dir, items):
 
 
 def write_file(vault_dir, *parts, data):
-    write_files(vault_dir, [(parts, data)])
+    write_files(vault_dir, [(parts, data)], follow_top=False)
 
 
 def make_password():
@@ -350,7 +355,7 @@ def save_header(vault_dir, header):
 
 
 def load_header(vault_dir):
-    return parse_json(read_file(vault_dir, "vault.json", limit=MAX_JSON))
+    return parse_json(read_file(vault_dir, "vault.json", limit=MAX_JSON, follow_top=False))
 
 
 def read_list(vault_dir, public):
@@ -359,7 +364,7 @@ def read_list(vault_dir, public):
 
     Returns (list, its fingerprint).
     """
-    blob = read_file(vault_dir, "files.list", limit=SIG_LEN + MAX_JSON)
+    blob = read_file(vault_dir, "files.list", limit=SIG_LEN + MAX_JSON, follow_top=False)
     try:
         public.verify(blob[:SIG_LEN], blob[SIG_LEN:], LIST_CONTEXT)
     except InvalidSignature:
@@ -433,8 +438,10 @@ def init(vault_dir, password, decoy_password=None, settings=DEFAULT_ARGON2):
     if password == decoy_password:
         raise ValueError("the real and decoy passwords must be different")
     vault_dir = Path(vault_dir)
+    if vault_dir.is_symlink():
+        raise ValueError(f"{vault_dir} is a symlink, not a vault folder")
     vault_dir.mkdir(parents=True, exist_ok=True)
-    top = open_folder(vault_dir)
+    top = open_folder(vault_dir, follow_top=False)
     try:
         try:
             os.mkdir("files", 0o700, dir_fd=top)  # refuses an existing folder or planted symlink
@@ -573,7 +580,7 @@ def add_unlocked(vault_dir, slot, signer, name_key, data, name, decoy_data=None,
     secrets.SystemRandom().shuffle(order)
     locked = {n: SUITE.encrypt(pad(contents[n], size), public_key(header, n), info=file_label(name))
               for n in order}
-    write_files(vault_dir, [(("files", str(n), f"{fid}.locked"), locked[n]) for n in order])
+    write_files(vault_dir, [(("files", str(n), f"{fid}.locked"), locked[n]) for n in order], follow_top=False)
     file_list["files"][fid] = {"copies": [hashlib.sha256(locked[n]).hexdigest() for n in SLOTS],
                                "name": lock_name(name_key, name)}
     file_list["counter"] += 1
@@ -589,7 +596,8 @@ def read_listed(vault_dir, public, fid, last_list=None):
     file_list, fingerprint = read_list(vault_dir, public)
     check_last(fingerprint, last_list)
     listed = file_list["files"].get(fid)
-    copies = [read_file(vault_dir, "files", str(m), f"{fid}.locked", limit=MAX_LOCKED)
+    copies = [read_file(vault_dir, "files", str(m), f"{fid}.locked", limit=MAX_LOCKED,
+                              follow_top=False)
               if listed is not None else b"" for m in SLOTS]
     if listed is None or any(hashlib.sha256(copies[m]).hexdigest() != listed["copies"][m] for m in SLOTS):
         raise ValueError("that file isn't the version in the vault's signed file list")
@@ -723,13 +731,15 @@ def state_file(header):
 def last_seen(header):
     """The fingerprint remembered for this vault, or None if this computer has never seen it."""
     path = state_file(header)
-    return path.read_text().strip() if path.exists() else None
+    if not os.path.lexists(path):
+        return None
+    return read_file(path.parent, path.name, limit=128, follow_top=True).decode().strip()
 
 
 def remember(header, fingerprint):
     path = state_file(header)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path.write_text(fingerprint + "\n")
+    write_files(path.parent, [((path.name,), (fingerprint + "\n").encode())], follow_top=True)
 
 
 def ask_password(prompt="Vault password: "):
@@ -826,7 +836,7 @@ def run(args):
         else:
             out = Path(args.out)
             try:
-                write_files(out.parent, [((out.name,), data)])
+                write_files(out.parent, [((out.name,), data)], follow_top=True)
             except (OSError, ValueError) as e:
                 sys.exit(f"Couldn't write {out}: {e}")
             print(f"Opened {args.name} to {args.out}. That copy is unlocked: delete it when you're done.")
