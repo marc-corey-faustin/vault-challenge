@@ -1,7 +1,10 @@
 """Generate the challenge files and the private Level 2 answers file.
 
 Usage: python make_challenge.py OUT_DIR ANSWERS_FILE
+
+ANSWERS_FILE must be outside OUT_DIR.
 """
+import fcntl
 import hashlib
 import os
 import random
@@ -19,6 +22,49 @@ LEVEL3_BALANCE = b"balance=1000"
 
 def sha256(text):
     return hashlib.sha256(text.encode()).hexdigest()
+
+
+def fd_path(fd):
+    """The current path of an open file descriptor, if the OS can provide it."""
+    if hasattr(fcntl, "F_GETPATH"):
+        try:
+            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024)
+            return Path(os.fsdecode(raw.split(b"\0", 1)[0]))
+        except OSError:
+            pass
+    for base in ("/proc/self/fd", "/dev/fd"):
+        try:
+            target = os.readlink(f"{base}/{fd}")
+        except OSError:
+            continue
+        if target.startswith("/"):
+            return Path(target)
+    return None
+
+
+def check_answers_parent(fd, out):
+    """Refuse an open answers directory that is, or is inside, the public folder."""
+    actual = fd_path(fd)
+    if actual is None:
+        raise ValueError("can't verify the answers folder")
+    if path_in_directory(actual, out):
+        raise ValueError("the answers file must be outside the challenge folder")
+
+
+def open_answers_parent(answers_file, out):
+    """Open and validate the answers directory, returning its directory descriptor."""
+    try:
+        fd = os.open(answers_file.parent, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError as e:
+        raise ValueError(f"can't open the answers folder: {e}") from None
+    try:
+        check_answers_parent(fd, out)
+        if not os.path.samestat(os.fstat(fd), os.stat(answers_file.parent)):
+            raise ValueError("the answers folder changed while it was being opened")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def level1(out, settings):
@@ -62,23 +108,69 @@ def level3(out, settings):
     return hashlib.sha256((Path(out) / "vault.json").read_bytes()).hexdigest(), list_hash
 
 
+def path_in_directory(path, directory):
+    """Whether `path` is `directory` or inside it, following links and case aliases."""
+    directory = Path(directory)
+    dir_stat = os.stat(directory)
+    for candidate in (Path(path), Path(path).resolve()):
+        current = candidate
+        while True:
+            try:
+                info = os.stat(current)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return True
+            else:
+                if (info.st_dev, info.st_ino) == (dir_stat.st_dev, dir_stat.st_ino):
+                    return True
+            if current.parent == current:
+                break
+            current = current.parent
+    return False
+
+
 def make(out_dir, answers_file, settings=vault.DEFAULT_ARGON2):
     out = Path(out_dir)
+    answers_arg = os.fsdecode(os.fspath(answers_file))
+    if answers_arg.endswith(("/", os.sep)):
+        raise ValueError("the answers file must be a file")
+    answers_file = Path(answers_arg)
+    if not answers_file.name:
+        raise ValueError("the answers file must have a name")
+    if answers_file.is_symlink() or (answers_file.exists() and not answers_file.is_file()):
+        raise ValueError("the answers file must be a regular file")
     if out.exists():
         raise FileExistsError(f"{out} already exists")
-    flag_hash = level1(out / "level1", settings)
-    answers = level2(out / "level2", settings)
-    vault_hash, list_hash = level3(out / "level3", settings)
-    salt = secrets.token_hex(16)
-    fd = os.open(answers_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    out.mkdir(parents=True)
     try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w") as f:
-            fd = -1
-            f.write(f"salt {salt}\n" + answers)
+        if path_in_directory(answers_file, out):
+            raise ValueError("the answers file must be outside the challenge folder")
+        parent_fd = open_answers_parent(answers_file, out)
+    except BaseException:
+        try:
+            out.rmdir()
+        except OSError:
+            pass
+        raise
+    try:
+        flag_hash = level1(out / "level1", settings)
+        answers = level2(out / "level2", settings)
+        vault_hash, list_hash = level3(out / "level3", settings)
+        salt = secrets.token_hex(16)
+        check_answers_parent(parent_fd, out)
+        fd = os.open(answers_file.name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                     0o600, dir_fd=parent_fd)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", newline="\n") as f:
+                fd = -1
+                f.write(f"salt {salt}\n" + answers)
+        finally:
+            if fd >= 0:
+                os.close(fd)
     finally:
-        if fd >= 0:
-            os.close(fd)
+        os.close(parent_fd)
     return flag_hash, sha256(salt + answers), vault_hash, list_hash
 
 
