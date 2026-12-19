@@ -343,6 +343,13 @@ class VaultTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             vault.parse_json(json.dumps([value]).encode())
 
+    def test_non_finite_json_numbers_refused(self):
+        for raw in (b'{"x": 1e999}', b'{"x": -1e999}', b'{"x": NaN}',
+                    b'{"x": Infinity}', b'{"x": -Infinity}'):
+            with self.assertRaises(ValueError):
+                vault.parse_json(raw)
+        self.assertEqual(vault.parse_json(b'{"x": 1.5}')["x"], 1.5)
+
     def test_tampered_copy_in_either_slot_blocks_both_passwords(self):
         # Opening checks both slots, so a tampered copy can't be used to learn which is real.
         for slot in vault.SLOTS:

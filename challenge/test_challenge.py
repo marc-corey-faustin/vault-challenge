@@ -54,6 +54,11 @@ class ChallengeTest(unittest.TestCase):
         self.assertAlmostEqual(check.chance_by_guessing(15, 20), 0.0207, places=4)
         self.assertEqual(check.chance_by_guessing(0, 20), 1.0)
 
+    def test_leak_requires_every_vault(self):
+        self.assertFalse(check.counts_as_leak(19))
+        self.assertTrue(check.counts_as_leak(20))
+        self.assertEqual(check.chance_by_guessing(check.LEAK_AT, 20), 1 / 2 ** 20)
+
     def test_level3_untouched_is_not_broken(self):
         verdict = check.check_forge(self.tmp / "out" / "level3", self.vault_hash, self.list_hash)
         self.assertEqual(verdict, "The file list is the original. Not broken.")

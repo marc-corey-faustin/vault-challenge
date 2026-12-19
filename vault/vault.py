@@ -58,6 +58,7 @@ import getpass
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -123,7 +124,7 @@ def check_depth(value):
 
 
 def parse_json(raw):
-    """json.loads that refuses repeated keys and NaN/Infinity instead of quietly accepting them."""
+    """json.loads that refuses repeated keys and non-finite numbers instead of accepting them."""
     def no_repeats(pairs):
         if len({k for k, _ in pairs}) != len(pairs):
             raise ValueError("repeated key in a vault file")
@@ -131,10 +132,21 @@ def parse_json(raw):
 
     def no_constants(word):
         raise ValueError(f"{word} isn't allowed in a vault file")
+
+    def finite_float(text):
+        try:
+            value = float(text)
+        except (OverflowError, ValueError):
+            raise ValueError(f"{text} isn't a finite number") from None
+        if not math.isfinite(value):
+            raise ValueError(f"{text} isn't a finite number")
+        return value
+
     if len(raw) > MAX_JSON:
         raise ValueError("vault file is too big")
     try:
-        value = json.loads(raw, object_pairs_hook=no_repeats, parse_constant=no_constants)
+        value = json.loads(raw, object_pairs_hook=no_repeats, parse_constant=no_constants,
+                           parse_float=finite_float)
     except RecursionError:
         raise ValueError("vault file is nested too deeply") from None
     check_depth(value)

@@ -4,8 +4,8 @@ Level 1: python check.py flag "FLAG{...}"
   Says whether a claimed flag matches the published fingerprint.
 Level 2: python check.py guesses ANSWERS_FILE GUESSES_FILE
   GUESSES_FILE has one line per vault: "vault-01 0". Counts right guesses, and gives the
-  chance of doing at least that well by guessing. 15 or more of 20 counts as a leak
-  (about 2% by chance). Only the answers file's owner can run this.
+  chance of doing at least that well by guessing. All 20 must be right to count as a leak
+  (1 in 1,048,576 by chance). Only the answers file's owner can run this.
 Level 3: python check.py forge LEVEL3_DIR
   Checks vault.json is the published original, then runs the same checks the vault runs
   before it opens a file: the file list's signature, and both compartments' copies of every
@@ -23,7 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "vault"))
 import vault  # noqa: E402
 
-LEAK_AT = 15
+LEAK_AT = 20  # all vaults; the README also limits each challenger to one guess file
 PUBLISHED_FLAG = "b0e517103f3eac205f2c1c7f95ab21f1e050cc257b2f54b1b035c0c936564a15"
 PUBLISHED_VAULT_JSON = "5f9e4eddac9218d9563f37858f755d63d42374c4989afacfd9a4b815390b4634"
 PUBLISHED_LIST = "08c26a6078c24b37d9237cbe0374748504322b92762b96e87fd5b397be0750b2"
@@ -41,6 +41,11 @@ def read_pairs(text):
 def chance_by_guessing(right, total):
     """Chance of getting at least `right` of `total` by flipping a coin."""
     return sum(comb(total, k) for k in range(right, total + 1)) / 2 ** total
+
+
+def counts_as_leak(right):
+    """Whether a Level 2 score is high enough to count as a leak."""
+    return right >= LEAK_AT
 
 
 def check_guesses(answers_text, guesses_text):
@@ -89,8 +94,9 @@ def main():
     elif len(sys.argv) == 4 and sys.argv[1] == "guesses":
         right, total, chance, fingerprint = check_guesses(
             open(sys.argv[2]).read(), open(sys.argv[3]).read())
-        print(f"{right} of {total} right. Chance of that by guessing: {100 * chance:.2f}%")
-        print("That counts as a leak." if right >= LEAK_AT else "Not a leak.")
+        print(f"{right} of {total} right. Chance of that by guessing: {100 * chance:.3g}%"
+                  f" (1 in {1 / chance:,.0f})")
+        print("That counts as a leak." if counts_as_leak(right) else "Not a leak.")
         print(f"Answers fingerprint (should match the published one): {fingerprint}")
     elif len(sys.argv) == 3 and sys.argv[1] == "forge":
         print(check_forge(sys.argv[2]))

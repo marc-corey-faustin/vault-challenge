@@ -24,7 +24,7 @@ Check a flag: `python challenge/check.py flag "FLAG{...}"`
 
 ## Level 2: spot the real compartment
 
-`levels/level2/before/` and `levels/level2/after/` hold 20 vaults, each copied twice with 5 files added in between. For each vault, say which compartment (0 or 1) is real. Send one line per vault, like `vault-01 0`. Guessing gets 15 or more right only about 2% of the time, so 15 or more counts as a leak.
+`levels/level2/before/` and `levels/level2/after/` hold 20 vaults, each copied twice with 5 files added in between. For each vault, say which compartment (0 or 1) is real. Send one line per vault, like `vault-01 0`. Only one guess file per challenger is accepted. All 20 must be right to count as a leak; a random file has a 1 in 1,048,576 chance of doing that.
 
 Answers SHA-256 (so you can check later that I didn't change them): `ea03612dc464e39cc9e06ba6d097249bde4f135109ff909022bebe3de9b15039`
 
