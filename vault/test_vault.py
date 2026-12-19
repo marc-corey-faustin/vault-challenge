@@ -366,6 +366,27 @@ class VaultTest(unittest.TestCase):
                 os.environ["VAULT_STATE_DIR"] = old
             shutil.rmtree(state_dir)
 
+    def test_state_folder_errors_fail_closed(self):
+        parent = Path(tempfile.mkdtemp())
+        state = parent / "state"
+        old = os.environ.get("VAULT_STATE_DIR")
+        os.environ["VAULT_STATE_DIR"] = str(state)
+        try:
+            header = vault.load_header(self.dir)
+            state.write_text("not a folder")
+            with self.assertRaises(ValueError):
+                vault.last_seen(header)
+            state.unlink()
+            state.symlink_to(parent / "missing", target_is_directory=True)
+            with self.assertRaises(ValueError):
+                vault.last_seen(header)
+        finally:
+            if old is None:
+                os.environ.pop("VAULT_STATE_DIR", None)
+            else:
+                os.environ["VAULT_STATE_DIR"] = old
+            shutil.rmtree(parent)
+
     def test_huge_argon2_setting_refused_before_hashing(self):
         header = vault.load_header(self.dir)
         header["argon2"]["passes"] = 10 ** 6

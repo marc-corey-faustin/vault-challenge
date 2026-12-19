@@ -732,8 +732,15 @@ def state_file(header):
 def last_seen(header):
     """The fingerprint remembered for this vault, or None if this computer has never seen it."""
     path = state_file(header)
-    if not os.path.lexists(path):
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        # No state file yet is normal, unless the state folder itself is a broken link.
+        if os.path.lexists(path.parent) and not path.parent.exists():
+            raise ValueError("the state folder is a broken link") from None
         return None
+    except OSError as e:
+        raise ValueError(f"can't read the state file: {e}") from None
     return read_file(path.parent, path.name, limit=128, follow_top=True).decode().strip()
 
 
