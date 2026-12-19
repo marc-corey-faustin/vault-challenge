@@ -17,6 +17,7 @@ Usage:
 """
 import argparse
 import base64
+import fcntl
 import getpass
 import hashlib
 import hmac
@@ -30,6 +31,7 @@ import statistics
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from cryptography.hazmat.primitives import hpke
@@ -144,6 +146,41 @@ def open_folder(vault_dir, *parts, follow_top=True):
     except BaseException:
         os.close(fd)
         raise
+
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def ensure_dir_durable(path):
+    """Create a directory if needed and persist every directory entry in its path."""
+    path = Path(path)
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    current = path.resolve()
+    while True:
+        fsync_dir(current)
+        if current.parent == current:
+            break
+        current = current.parent
+
+
+@contextmanager
+def vault_lock(vault_dir):
+    """Serialize list and state changes for one vault across processes."""
+    fd = open_folder(vault_dir, follow_top=False)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
 
 
 def read_file(vault_dir, *parts, limit, follow_top=True):
@@ -532,6 +569,13 @@ def add_unlocked(vault_dir, slot, signer, name_key, data, name, decoy_data=None,
     `slot`, `signer` and `name_key` come from unlock(). The two ciphertexts have the same
     padded size and are written in random order. `last_list` refuses an older list.
     """
+    with vault_lock(vault_dir):
+        return add_unlocked_locked(vault_dir, slot, signer, name_key, data, name, decoy_data,
+                                   last_list, track_state)
+
+
+def add_unlocked_locked(vault_dir, slot, signer, name_key, data, name, decoy_data=None,
+                        last_list=None, track_state=False):
     name = check_name(name)
     if slot not in SLOTS:
         raise ValueError("slot must be 0 or 1")
@@ -547,6 +591,8 @@ def add_unlocked(vault_dir, slot, signer, name_key, data, name, decoy_data=None,
     if signer.public_key().public_bytes_raw() != public.public_bytes_raw():
         raise ValueError("this signing key doesn't belong to this vault")
     file_list, fingerprint = read_list(vault_dir, public)
+    if track_state:
+        last_list = last_seen(header)
     check_last(fingerprint, last_list)
     fid = file_id(name_key, name)
     size = padded_size(len(data))
@@ -626,6 +672,11 @@ def recover(vault_dir, shares, new_password, decoy_password=None):
     Without the decoy password, the other slot is re-locked with a random key and the old
     decoy password stops working. Fewer than two shares raise MnemonicError.
     """
+    with vault_lock(vault_dir):
+        return recover_locked(vault_dir, shares, new_password, decoy_password)
+
+
+def recover_locked(vault_dir, shares, new_password, decoy_password):
     if new_password == decoy_password:
         raise ValueError("the new password can't be the decoy password")
     header = load_header(vault_dir)
@@ -713,7 +764,7 @@ def state_file(header):
 
 def write_state(header, text):
     path = state_file(header)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ensure_dir_durable(path.parent)
     write_files(path.parent, [((path.name,), text.encode())], follow_top=True, durable=True)
 
 
@@ -787,7 +838,6 @@ def run(args):
         password = make_password()
         decoy = None if args.one_password else make_password()
         _, shares = init(args.vault, password, decoy)
-        header = load_header(args.vault)
         print(f"Vault made in {args.vault}\n")
         print(f"Real password:  {password}")
         if decoy is None:
@@ -806,10 +856,11 @@ def run(args):
             print(f"Share {i}:\n{share}\n")
         print(CLEAR_NOTE)
         try:
+            header = load_header(args.vault)
             remember(header, read_list(args.vault, check_keys(header))[1])
         except (OSError, ValueError) as e:
             print(f"Warning: couldn't remember this vault's state: {e}", file=sys.stderr)
-            print(f"After fixing the state folder, run: python vault.py trust {args.vault}",
+            print(f"After fixing the vault or state folder, run: python vault.py trust {args.vault}",
                   file=sys.stderr)
         return
     header = load_header(args.vault)
@@ -871,8 +922,9 @@ def run(args):
               + (", and so does your decoy password." if decoy else "."))
         print(CLEAR_NOTE)
     elif args.cmd == "trust":
-        file_list, fingerprint, _ = current_list(args.vault, ask_password())
-        remember(header, fingerprint)
+        with vault_lock(args.vault):
+            file_list, fingerprint, _ = current_list(args.vault, ask_password())
+            remember(header, fingerprint)
         print(f"This computer now trusts this copy of the vault (files: {len(file_list['files'])}, "
               f"adds so far: {file_list['counter']}).")
 

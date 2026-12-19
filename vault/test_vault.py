@@ -1,10 +1,12 @@
 import contextlib
+import fcntl
 import io
 import json
 import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -382,6 +384,79 @@ class VaultTest(unittest.TestCase):
                 os.environ["VAULT_STATE_DIR"] = old
             shutil.rmtree(parent)
 
+    def test_state_directory_creation_fsyncs_parents(self):
+        root = Path(tempfile.mkdtemp())
+        state_dir = root / "one" / "two"
+        old = os.environ.get("VAULT_STATE_DIR")
+        os.environ["VAULT_STATE_DIR"] = str(state_dir)
+        calls = []
+        real_fsync_dir = vault.fsync_dir
+
+        def record(path):
+            calls.append(Path(path))
+            return real_fsync_dir(path)
+
+        vault.fsync_dir = record
+        try:
+            vault.remember(vault.load_header(self.dir), "a" * 64)
+        finally:
+            vault.fsync_dir = real_fsync_dir
+            if old is None:
+                os.environ.pop("VAULT_STATE_DIR", None)
+            else:
+                os.environ["VAULT_STATE_DIR"] = old
+            shutil.rmtree(root)
+        self.assertIn(state_dir.resolve(), calls)
+        self.assertIn(state_dir.parent.resolve(), calls)
+        self.assertIn(root.resolve(), calls)
+
+    def test_vault_lock_is_exclusive(self):
+        with vault.vault_lock(self.dir):
+            fd = vault.open_folder(self.dir, follow_top=False)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
+
+    def test_concurrent_adds_keep_both_files_and_state(self):
+        state_dir = Path(tempfile.mkdtemp())
+        old = os.environ.get("VAULT_STATE_DIR")
+        os.environ["VAULT_STATE_DIR"] = str(state_dir)
+        try:
+            self.add(b"v1", "a.txt")
+            header = vault.load_header(self.dir)
+            vault.remember(header, vault.read_list(self.dir, vault.check_keys(header))[1])
+            barrier = threading.Barrier(3)
+            errors = []
+
+            def add_file(name, data):
+                try:
+                    barrier.wait()
+                    vault.add(self.dir, data, name, PASSWORD, b"d" * len(data), track_state=True)
+                except BaseException as e:
+                    errors.append(e)
+
+            threads = [threading.Thread(target=add_file, args=(f"{n}.txt", bytes([n])), daemon=True)
+                       for n in (1, 2)]
+            for thread in threads:
+                thread.start()
+            barrier.wait()
+            for thread in threads:
+                thread.join(10)
+                self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            header = vault.load_header(self.dir)
+            self.assertEqual(vault.list_files(self.dir, PASSWORD), ["1.txt", "2.txt", "a.txt"])
+            self.assertEqual(vault.last_seen(header),
+                             vault.read_list(self.dir, vault.check_keys(header))[1])
+        finally:
+            if old is None:
+                os.environ.pop("VAULT_STATE_DIR", None)
+            else:
+                os.environ["VAULT_STATE_DIR"] = old
+            shutil.rmtree(state_dir)
+
     def test_interrupted_add_leaves_pending_state(self):
         state_dir = Path(tempfile.mkdtemp())
         old = os.environ.get("VAULT_STATE_DIR")
@@ -405,6 +480,8 @@ class VaultTest(unittest.TestCase):
             self.assertEqual(vault.last_seen(header), vault.PENDING)
             with self.assertRaises(ValueError):
                 vault.check_last(fingerprint, vault.PENDING)
+            current = vault.read_list(self.dir, vault.check_keys(header))[1]
+            vault.remember(header, current)
             new_fingerprint = vault.add(self.dir, b"v3", "b.txt", PASSWORD, b"d3",
                                         track_state=True)
             self.assertEqual(vault.last_seen(header), new_fingerprint)
@@ -781,6 +858,23 @@ class CommandLineTest(unittest.TestCase):
         Path(os.environ["VAULT_STATE_DIR"]).write_text("not a folder")
         with contextlib.redirect_stderr(io.StringIO()) as err:
             printed, stopped = self.run_cli("init", self.vault)
+        self.assertIsNone(stopped)
+        self.assertIn("Real password:", printed)
+        self.assertIn("Share 1:", printed)
+        self.assertIn("Warning", err.getvalue())
+
+    def test_setup_shows_credentials_when_header_read_fails(self):
+        real_load_header = vault.load_header
+
+        def fail_load(folder):
+            raise ValueError("boom")
+
+        vault.load_header = fail_load
+        try:
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                printed, stopped = self.run_cli("init", self.vault)
+        finally:
+            vault.load_header = real_load_header
         self.assertIsNone(stopped)
         self.assertIn("Real password:", printed)
         self.assertIn("Share 1:", printed)
