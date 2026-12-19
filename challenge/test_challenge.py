@@ -65,6 +65,13 @@ class ChallengeTest(unittest.TestCase):
     def test_answers_file_is_private(self):
         self.assertEqual(stat.S_IMODE(self.answers_file.stat().st_mode), 0o600)
 
+    def test_answers_file_inside_challenge_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "public"
+            with self.assertRaises(ValueError):
+                make_challenge.make(out, out / "answers.txt", FAST)
+            self.assertFalse(out.exists())
+
     def test_balance_constants_match_the_generated_list(self):
         level3 = self.tmp / "out" / "level3"
         fid, copies = make_challenge.balance_constants(level3)

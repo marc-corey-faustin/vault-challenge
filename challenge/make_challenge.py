@@ -1,6 +1,8 @@
 """Generate the challenge files and the private Level 2 answers file.
 
 Usage: python make_challenge.py OUT_DIR ANSWERS_FILE
+
+ANSWERS_FILE must be outside OUT_DIR.
 """
 import hashlib
 import os
@@ -64,8 +66,13 @@ def level3(out, settings):
 
 def make(out_dir, answers_file, settings=vault.DEFAULT_ARGON2):
     out = Path(out_dir)
+    answers_file = Path(answers_file)
     if out.exists():
         raise FileExistsError(f"{out} already exists")
+    out_path = out.resolve()
+    answers_path = answers_file.resolve()
+    if answers_path == out_path or out_path in answers_path.parents:
+        raise ValueError("the answers file must be outside the challenge folder")
     flag_hash = level1(out / "level1", settings)
     answers = level2(out / "level2", settings)
     vault_hash, list_hash = level3(out / "level3", settings)
