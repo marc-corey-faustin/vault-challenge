@@ -72,6 +72,24 @@ class ChallengeTest(unittest.TestCase):
                 make_challenge.make(out, out / "answers.txt", FAST)
             self.assertFalse(out.exists())
 
+    @unittest.skipUnless(sys.platform == "darwin", "case-insensitive filesystem")
+    def test_answers_file_case_alias_inside_challenge_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "Public"
+            answers = Path(tmp) / "public" / "answers.txt"
+            with self.assertRaises(ValueError):
+                make_challenge.make(out, answers, FAST)
+            self.assertFalse(out.exists())
+
+    def test_answers_file_symlink_into_challenge_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            alias = Path(tmp) / "alias"
+            alias.symlink_to(out, target_is_directory=True)
+            with self.assertRaises(ValueError):
+                make_challenge.make(out, alias / "answers.txt", FAST)
+            self.assertFalse(out.exists())
+
     def test_balance_constants_match_the_generated_list(self):
         level3 = self.tmp / "out" / "level3"
         fid, copies = make_challenge.balance_constants(level3)
@@ -130,7 +148,11 @@ class ChallengeTest(unittest.TestCase):
         duplicate = "\n".join([lines[0], lines[1], lines[1], *lines[3:]]) + "\n"
         bad_value = self.answers_text.replace(lines[1], f"{lines[1].split()[0]} 2")
         bad_salt = self.answers_text.replace(lines[0], "salt " + "A" * 32)
-        for bad in (duplicate, bad_value, bad_salt, "\n".join(lines[:-1]) + "\n"):
+        crlf = self.answers_text.replace("\n", "\r\n")
+        no_final_newline = self.answers_text.rstrip("\n")
+        salt_tab = self.answers_text.replace("salt ", "salt\t", 1)
+        for bad in (duplicate, bad_value, bad_salt, "\n".join(lines[:-1]) + "\n",
+                    crlf, no_final_newline, salt_tab):
             with self.assertRaises(ValueError):
                 check.check_guesses(bad, self.official_guesses())
 

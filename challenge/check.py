@@ -57,7 +57,9 @@ def parse_answers(text):
         if len(parts) != 2 or parts[0] != name or parts[1] not in ("0", "1"):
             raise ValueError(f"answers file line for {name} is malformed")
         answers[name] = parts[1]
-    body = "\n".join(lines[1:]) + "\n"
+    body = "".join(f"{name} {answers[name]}\n" for name in ANSWER_NAMES)
+    if text != f"salt {salt}\n{body}":
+        raise ValueError("answers file isn't in canonical form")
     return salt, body, answers
 
 

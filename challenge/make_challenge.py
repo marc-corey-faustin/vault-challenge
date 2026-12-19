@@ -64,14 +64,39 @@ def level3(out, settings):
     return hashlib.sha256((Path(out) / "vault.json").read_bytes()).hexdigest(), list_hash
 
 
+def path_in_directory(path, directory):
+    """Whether `path` is `directory` or inside it, following links and case aliases."""
+    directory = Path(directory)
+    dir_stat = os.stat(directory)
+    for candidate in (Path(path), Path(path).resolve()):
+        current = candidate
+        while True:
+            try:
+                info = os.stat(current)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return True
+            else:
+                if (info.st_dev, info.st_ino) == (dir_stat.st_dev, dir_stat.st_ino):
+                    return True
+            if current.parent == current:
+                break
+            current = current.parent
+    return False
+
+
 def make(out_dir, answers_file, settings=vault.DEFAULT_ARGON2):
     out = Path(out_dir)
     answers_file = Path(answers_file)
     if out.exists():
         raise FileExistsError(f"{out} already exists")
-    out_path = out.resolve()
-    answers_path = answers_file.resolve()
-    if answers_path == out_path or out_path in answers_path.parents:
+    out.mkdir(parents=True)
+    if path_in_directory(answers_file, out):
+        try:
+            out.rmdir()
+        except OSError:
+            pass
         raise ValueError("the answers file must be outside the challenge folder")
     flag_hash = level1(out / "level1", settings)
     answers = level2(out / "level2", settings)
