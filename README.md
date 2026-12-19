@@ -9,7 +9,7 @@ Nothing here is "unbreakable", and nobody winning would not prove it safe. What 
 ```
 python3 -m venv .venv
 source .venv/bin/activate
-pip install "cryptography==51.0.1" "shamir-mnemonic==0.3.0"
+pip install -r requirements.txt
 ```
 
 `vault/run.sh` runs the vault's tests and timings. `challenge/run.sh` runs the challenge tests.
@@ -111,6 +111,7 @@ A review of the format 6 signing found that `locked_keys` and `recovery_locked_k
 
 - Attack only the files in this repo. Don't touch my accounts, computers or email.
 - Report findings privately to marc@twosecondsites.com. Please give me time to fix a bug before you post it.
+- Security policy and scope: [.github/SECURITY.md](.github/SECURITY.md).
 - Anyone who breaks a level gets their name here. There is no money prize.
 
 ## Copyright and use
